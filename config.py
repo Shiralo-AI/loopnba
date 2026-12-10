@@ -38,16 +38,16 @@ class TrainConfig:
     seed: int = 42
 
     # バッチ・メモリ安全設定（実効バッチサイズ = 2 * 16 = 32 / 16,384 tok/step）
-    batch_size: int = 2
-    grad_accum_steps: int = 16
+    batch_size: int = 8
+    grad_accum_steps: int = 14
 
     # ループ回数サンプリング
     min_train_loops: int = 2
     max_train_loops: int = 6
 
     # Optimizer (Muon)
-    muon_lr: float = 1e-2
-    min_muon_lr: float = 1e-3
+    muon_lr: float = 3e-3
+    min_muon_lr: float = 3e-4
     adamw_lr: float = 3e-4
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0

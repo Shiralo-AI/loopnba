@@ -50,8 +50,9 @@ class Mamba2Block(nn.Module):
         B_ssm = mx.repeat(B_ssm.reshape(B, L, self.n_groups, self.d_state), repeats, axis=2)
         C_ssm = mx.repeat(C_ssm.reshape(B, L, self.n_groups, self.d_state), repeats, axis=2)
 
-        dt = nn.softplus(dt + self.dt_bias)
-        dA = -dt * mx.exp(self.A_log)
+        # SSM離散化パラメータはオーバーフロー防止のためfloat32で計算
+        dt = nn.softplus(dt.astype(mx.float32) + self.dt_bias.astype(mx.float32))
+        dA = -dt * mx.exp(self.A_log.astype(mx.float32))
 
         # チャンク倍数へパディング
         C_len = self.chunk_size
@@ -66,22 +67,24 @@ class Mamba2Block(nn.Module):
         L_pad = x_ssm.shape[1]
         n_chunks = L_pad // C_len
 
-        x_dt = (x_ssm * dt[..., None]).reshape(B, n_chunks, C_len, self.n_heads, self.head_dim)
-        B_chk = B_ssm.reshape(B, n_chunks, C_len, self.n_heads, self.d_state)
-        C_chk = C_ssm.reshape(B, n_chunks, C_len, self.n_heads, self.d_state)
+        x_dt = (x_ssm.astype(mx.float32) * dt[..., None]).reshape(
+            B, n_chunks, C_len, self.n_heads, self.head_dim
+        )
+        B_chk = B_ssm.reshape(B, n_chunks, C_len, self.n_heads, self.d_state).astype(mx.float32)
+        C_chk = C_ssm.reshape(B, n_chunks, C_len, self.n_heads, self.d_state).astype(mx.float32)
         dA_chk = dA.reshape(B, n_chunks, C_len, self.n_heads)
 
-        # 1. チャンク内計算
+        # 1. チャンク内計算（分岐なし：正の差分を0にクランプしてからexpし下三角マスクを乗算）
         dA_cs = mx.cumsum(dA_chk, axis=2)
         decay_diff = dA_cs[:, :, :, None, :] - dA_cs[:, :, None, :, :]
-        causal = mx.tril(mx.ones((C_len, C_len), dtype=mx.bool_))
-        decay_mask = mx.where(causal[None, None, :, :, None], mx.exp(decay_diff), 0.0)
+        causal = mx.tril(mx.ones((C_len, C_len), dtype=decay_diff.dtype))
+        decay_mask = mx.exp(mx.minimum(decay_diff, 0.0)) * causal[None, None, :, :, None]
 
         CB = mx.einsum("bclhd,bcshd->bclsh", C_chk, B_chk)
         Y_diag = mx.einsum("bclsh,bcshp->bclhp", CB * decay_mask, x_dt)
 
         # 2. チャンク間状態伝播
-        state = mx.zeros((B, self.n_heads, self.d_state, self.head_dim), dtype=x_ssm.dtype)
+        state = mx.zeros((B, self.n_heads, self.d_state, self.head_dim), dtype=mx.float32)
         Y_off = []
         for c in range(n_chunks):
             dA_c = dA_cs[:, c]
@@ -93,7 +96,7 @@ class Mamba2Block(nn.Module):
             )
 
         Y = (Y_diag + mx.stack(Y_off, axis=1)).reshape(B, L_pad, self.n_heads, self.head_dim)[:, :L]
-        Y = (Y + x_ssm[:, :L] * self.D[None, None, :, None]).reshape(B, L, self.d_inner)
+        Y = (Y.astype(x.dtype) + x_ssm[:, :L] * self.D.astype(x.dtype)[None, None, :, None]).reshape(B, L, self.d_inner)
         return residual + self.out_proj(self.out_norm(Y * nn.silu(z)))
 
 
@@ -139,7 +142,7 @@ class SwiGLU(nn.Module):
 
 
 class MoELayer(nn.Module):
-    """Shared + Fine-grained Top-K MoE（ルーター確率を返し、Loss計算はtrain.py側へ委譲）"""
+    """Shared + Fine-grained Top-K MoE"""
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.num_routed = cfg.num_routed_experts
@@ -154,6 +157,8 @@ class MoELayer(nn.Module):
 
         probs = mx.softmax(self.router(x), axis=-1)
         top_idx = mx.argpartition(-probs, kth=self.top_k - 1, axis=-1)[..., :self.top_k]
+        top_idx = mx.stop_gradient(top_idx)
+
         top_w = mx.take_along_axis(probs, top_idx, axis=-1)
         top_w = top_w / mx.sum(top_w, axis=-1, keepdims=True)
 
