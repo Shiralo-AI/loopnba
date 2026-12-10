@@ -60,7 +60,7 @@ def save_checkpoint(save_dir: str, tag: str, model: HybridLoopedLM, optimizer: o
     # 1. モデル重み保存
     model.save_weights(os.path.join(ckpt_dir, "model.safetensors"))
 
-    # 2. Optimizer状態保存（キーをフラット化して保存）
+    # 2. Optimizer状態保存
     flat_opt = dict(tree_flatten(optimizer.state))
     if flat_opt:
         mx.save_safetensors(os.path.join(ckpt_dir, "optimizer.safetensors"), flat_opt)
@@ -93,17 +93,49 @@ def load_checkpoint(save_dir: str, tag: str, model: HybridLoopedLM, optimizer: o
     return start_step, current_epoch
 
 
-def make_loader(tokenizer, t_cfg: TrainConfig, epoch: int):
-    # エポックごとにシードを変えてシャッフル順を更新
+def make_loader(tokenizer, t_cfg: TrainConfig, seed: int):
     loader = HybridStreamLoader(
         tokenizer,
         batch_size=t_cfg.batch_size,
         seq_len=t_cfg.seq_len,
         edu_ratio=t_cfg.edu_ratio,
         cosmo_ratio=t_cfg.cosmo_ratio,
-        seed=t_cfg.seed + epoch - 1,
+        seed=seed,
     )
     return iter(loader)
+
+
+def evaluate_val(model: HybridLoopedLM, val_batches: list, num_loops: int = 4) -> float:
+    total_val = 0.0
+    for vx, vy in val_batches:
+        logits, _ = model(vx, num_loops=num_loops)
+        loss = nn.losses.cross_entropy(logits.astype(mx.float32), vy, reduction="mean")
+        mx.eval(loss)
+        total_val += loss.item()
+    return total_val / len(val_batches)
+
+
+def generate_sample(
+    model: HybridLoopedLM,
+    tokenizer,
+    max_seq_len: int,
+    prompt: str = "In science and mathematics,",
+    max_new_tokens: int = 40,
+    num_loops: int = 4,
+    temperature: float = 0.8,
+) -> str:
+    ids = tokenizer.encode(prompt, add_special_tokens=False)
+    x = mx.array([ids], dtype=mx.int32)
+
+    for _ in range(max_new_tokens):
+        x_cond = x[:, -max_seq_len:]
+        logits, _ = model(x_cond, num_loops=num_loops)
+        next_logits = logits[:, -1, :].astype(mx.float32) / max(temperature, 1e-5)
+        next_token = mx.random.categorical(next_logits)[:, None]
+        x = mx.concatenate([x, next_token], axis=1)
+        mx.eval(x)
+
+    return tokenizer.decode(x[0].tolist())
 
 
 def train():
@@ -128,7 +160,14 @@ def train():
             print(f"Resumed from checkpoint! Starting at Step {start_step} (Epoch {current_epoch})")
 
     tokenizer = get_tokenizer(t_cfg.tokenizer_name)
-    data_iter = make_loader(tokenizer, t_cfg, current_epoch)
+
+    # 学習用ローダーと独立したVal専用ローダー（seed=9999）から検証用4バッチを固定確保
+    print("Preparing validation batches (seed=9999)...")
+    val_iter = make_loader(tokenizer, t_cfg, seed=9999)
+    val_batches = [next(val_iter) for _ in range(4)]
+    del val_iter
+
+    data_iter = make_loader(tokenizer, t_cfg, seed=t_cfg.seed + current_epoch - 1)
     loss_and_grad_fn = nn.value_and_grad(model, compute_loss)
 
     tokens_per_step = t_cfg.batch_size * t_cfg.seq_len * t_cfg.grad_accum_steps
@@ -160,7 +199,6 @@ def train():
             try:
                 x, y = next(data_iter)
             except StopIteration:
-                # 1エポック完走時の処理
                 save_checkpoint(t_cfg.save_dir, f"epoch_{current_epoch}", model, optimizer, step, current_epoch)
                 save_checkpoint(t_cfg.save_dir, "latest", model, optimizer, step, current_epoch)
                 tqdm.write(f"Completed Epoch {current_epoch} at step {step}!")
@@ -171,7 +209,7 @@ def train():
                     return
 
                 pbar.set_description(f"Ep {current_epoch}/{t_cfg.num_epochs}")
-                data_iter = make_loader(tokenizer, t_cfg, current_epoch)
+                data_iter = make_loader(tokenizer, t_cfg, seed=t_cfg.seed + current_epoch - 1)
                 x, y = next(data_iter)
 
             (_, (ce_loss, aux_loss)), grads = loss_and_grad_fn(
@@ -208,13 +246,23 @@ def train():
         })
 
         if (step + 1) % t_cfg.save_every == 0:
+            val_loss = evaluate_val(model, val_batches, num_loops=m_cfg.default_loops)
+            sample_text = generate_sample(
+                model,
+                tokenizer,
+                max_seq_len=t_cfg.seq_len,
+                prompt="In science and mathematics,",
+                max_new_tokens=40,
+                num_loops=m_cfg.default_loops,
+            )
+
             save_checkpoint(t_cfg.save_dir, "latest", model, optimizer, step, current_epoch)
-            # 10,000ステップごとにマイルストーン保存も残す
             if (step + 1) % (t_cfg.save_every * 10) == 0:
                 save_checkpoint(t_cfg.save_dir, f"step_{step+1}", model, optimizer, step, current_epoch)
-            tqdm.write(f"Saved checkpoint at step {step+1} (seen {seen_b:.3f}B tokens)")
 
-    # 最終保存
+            tqdm.write(f"\n[Step {step+1}] Val Loss: {val_loss:.3f} | Seen: {seen_b:.3f}B")
+            tqdm.write(f"[Sample] {sample_text!r}\n")
+
     save_checkpoint(t_cfg.save_dir, "final", model, optimizer, t_cfg.max_steps - 1, current_epoch)
     print("Training finished!")
 

@@ -55,9 +55,9 @@ class TrainConfig:
 
     # Chinchilla最適（約6Bトークン = 366,000 steps）＆ Epoch・Resume設定
     num_epochs: int = 10            # データセット周回上限（いずれか到達で終了）
-    max_steps: int = 366000         # Chinchilla最適ステップ数
-    warmup_steps: int = 2000        # 長期学習向けにウォームアップ延長
+    max_steps: int = 52000       # 57,344 tok/step × 52,000 = 約2.98Bトークン
+    warmup_steps: int = 600      # 長期学習向けにウォームアップ延長
     log_every: int = 10
-    save_every: int = 1000
+    save_every: int = 200
     save_dir: str = "checkpoints"
     resume: bool = True             # Trueならcheckpoints/latestから自動再開
