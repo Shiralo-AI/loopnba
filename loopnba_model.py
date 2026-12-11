@@ -157,8 +157,8 @@ class SwiGLU(nn.Module):
 
 class MoELayer(nn.Module):
     """
-    mx.gather_mm によるスパース Top-K MoE
-    + DeepSeek-V3風 Auxiliary-Loss-Free Balancing（動的バイアス調整）
+    Capacity-based Batched Matmul によるスパース Top-K MoE
+    （Top-2の担当トークンだけを計算しつつ、gather_mmの逆伝播メモリ爆発を回避）
     """
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -166,6 +166,7 @@ class MoELayer(nn.Module):
         self.hidden_dim = cfg.moe_hidden_dim
         self.num_routed = cfg.num_routed_experts
         self.top_k = cfg.top_k
+        self.capacity_factor = 1.3
 
         self.shared = SwiGLU(cfg.dim, cfg.moe_hidden_dim * cfg.num_shared_experts)
         self.router = nn.Linear(cfg.dim, self.num_routed, bias=False)
@@ -182,27 +183,50 @@ class MoELayer(nn.Module):
     def __call__(self, x: mx.array) -> Tuple[mx.array, mx.array]:
         orig_shape = x.shape
         x_flat = x.reshape(-1, self.dim)
+        N = x_flat.shape[0]
+        E = self.num_routed
+        K = self.top_k
 
         shared_out = self.shared(x_flat)
 
+        # 1. ルーターでTop-Kエキスパートを決定
         raw_probs = mx.softmax(self.router(x_flat).astype(mx.float32), axis=-1)
-
         biased_scores = raw_probs + mx.stop_gradient(self.expert_bias)
-        top_idx = mx.argpartition(-biased_scores, kth=self.top_k - 1, axis=-1)[..., :self.top_k]
+        top_idx = mx.argpartition(-biased_scores, kth=K - 1, axis=-1)[..., :K]
         top_idx = mx.stop_gradient(top_idx)
 
         top_w = mx.take_along_axis(raw_probs, top_idx, axis=-1)
-        top_w = (top_w / mx.sum(top_w, axis=-1, keepdims=True)).astype(x.dtype)
+        top_w = top_w / mx.sum(top_w, axis=-1, keepdims=True)
 
-        x_exp = x_flat[:, None, None, :]  # (N, 1, 1, dim)
-        h1 = mx.gather_mm(x_exp, self.w1, rhs_indices=top_idx)
-        h3 = mx.gather_mm(x_exp, self.w3, rhs_indices=top_idx)
-        act = nn.silu(h1) * h3
-        routed_k = mx.gather_mm(act, self.w2, rhs_indices=top_idx).squeeze(2)  # (N, top_k, dim)
-        routed_out = mx.sum(routed_k * top_w[..., None], axis=1)
-
-        one_hot = mx.equal(top_idx[..., None], mx.arange(self.num_routed))
+        one_hot = mx.equal(top_idx[..., None], mx.arange(E))
         expert_counts = mx.stop_gradient(mx.sum(one_hot.astype(mx.float32), axis=(0, 1)))
+
+        # 2. 各エキスパートの担当トークンだけを固定定員 C にディスパッチ
+        M = N * K
+        capacity = N if N <= 64 else min(N, max(4, int(math.ceil((M / E) * self.capacity_factor))))
+
+        flat_token_idx = mx.repeat(mx.arange(N), K)   # (M,)
+        flat_expert_idx = top_idx.reshape(-1)         # (M,)
+        flat_weights = top_w.reshape(-1)              # (M,)
+
+        is_expert = mx.equal(mx.arange(E)[:, None], flat_expert_idx[None, :])  # (E, M)
+        order = mx.argsort(-is_expert.astype(mx.int32), axis=-1)[:, :capacity]  # (E, C)
+        valid_mask = mx.take_along_axis(is_expert, order, axis=-1)              # (E, C)
+
+        selected_tokens = flat_token_idx[order]  # (E, C)
+        selected_w = mx.take_along_axis(mx.broadcast_to(flat_weights[None, :], (E, M)), order, axis=-1)
+        selected_w = mx.where(valid_mask, selected_w, 0.0).astype(x.dtype)
+
+        # 3. 選ばれた担当分だけを標準 Batched Matmul (@) で計算
+        x_dispatched = x_flat[selected_tokens]  # (E, C, dim)
+        h1 = x_dispatched @ self.w1
+        h3 = x_dispatched @ self.w3
+        act = nn.silu(h1) * h3
+        y_weighted = (act @ self.w2) * selected_w[..., None]  # (E, C, dim)
+
+        # 4. 元のトークン位置に加算して戻す
+        routed_out = mx.zeros((N, self.dim), dtype=x.dtype)
+        routed_out = routed_out.at[selected_tokens.reshape(-1)].add(y_weighted.reshape(-1, self.dim))
 
         out = (shared_out + routed_out).reshape(orig_shape)
         return out, expert_counts
