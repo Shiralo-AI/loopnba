@@ -28,11 +28,11 @@ def make_diffusion_batch(x: mx.array, block_size: int = 16, mask_id: int = 0):
 
 
 def compute_loss(model: HybridLoopedDiffusionLM, x: mx.array, num_loops: int):
-    """Loss-Free Balancing 採用のため、純粋な Masked Diffusion 損失のみを返す"""
+    """巨大logitsのfloat32変換を避け、bfloat16のままCEを計算してメモリスパイクを抑制"""
     noisy_x, mask, loss_weight = make_diffusion_batch(x, model.block_size, model.mask_token_id)
     logits, layer_counts = model(x, noisy_x, num_loops=num_loops)
 
-    per_tok_ce = nn.losses.cross_entropy(logits.astype(mx.float32), x, reduction="none")
+    per_tok_ce = nn.losses.cross_entropy(logits, x, reduction="none").astype(mx.float32)
     mask_f = mask.astype(mx.float32)
     ce_loss = mx.sum(per_tok_ce * loss_weight * mask_f) / mx.maximum(mx.sum(mask_f), 1.0)
     return ce_loss, layer_counts
@@ -113,7 +113,7 @@ def evaluate_val(model: HybridLoopedDiffusionLM, val_batches: list, num_loops: i
         noisy_vx = mx.where(mask, model.mask_token_id, vx)
 
         logits, _ = model(vx, noisy_vx, num_loops=num_loops)
-        per_tok_ce = nn.losses.cross_entropy(logits.astype(mx.float32), vx, reduction="none")
+        per_tok_ce = nn.losses.cross_entropy(logits, vx, reduction="none").astype(mx.float32)
         mask_f = mask.astype(mx.float32)
         loss = mx.sum(per_tok_ce * mask_f) / mx.maximum(mx.sum(mask_f), 1.0)
         mx.eval(loss)
@@ -149,6 +149,9 @@ def generate_sample(
 
 
 def train():
+    if hasattr(mx, "set_cache_limit"):
+        mx.set_cache_limit(1024 * 1024 * 1024)
+
     m_cfg = ModelConfig()
     t_cfg = TrainConfig()
     save_dir = t_cfg.save_dir
@@ -156,7 +159,6 @@ def train():
 
     model = HybridLoopedDiffusionLM(m_cfg)
     model.set_dtype(mx.bfloat16)
-    # 動的バイアスは精度維持のためfloat32を保持
     for layer in model.core_layers:
         layer.moe.expert_bias = layer.moe.expert_bias.astype(mx.float32)
     mx.eval(model.parameters())
@@ -187,6 +189,7 @@ def train():
         f"(~{(t_cfg.max_steps * tokens_per_step) / 1e9:.2f}B tokens) | Block Size: {model.block_size}"
     )
 
+    model.train()
     pbar = tqdm(
         range(start_step, t_cfg.max_steps),
         initial=start_step,
@@ -244,7 +247,6 @@ def train():
         model.update_moe_biases(accum_counts, t_cfg.bias_update_rate)
         mx.eval(model.parameters(), optimizer.state)
 
-        # 負荷偏り指標（1.00 = 完全均等）
         imbalance = max(
             (mx.max(c) / mx.maximum(mx.mean(c), 1e-5)).item() for c in accum_counts
         )
@@ -264,8 +266,12 @@ def train():
         })
 
         if (step + 1) % t_cfg.save_every == 0:
+            model.eval()
             val_loss = evaluate_val(model, val_batches, num_loops=m_cfg.default_loops)
             sample_text = generate_sample(model, tokenizer, num_blocks=3, denoise_steps=4, loops_per_step=2)
+            model.train()
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
 
             save_checkpoint(save_dir, "latest", model, optimizer, step, current_epoch)
             if (step + 1) % (t_cfg.save_every * 10) == 0:

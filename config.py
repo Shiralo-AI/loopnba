@@ -39,9 +39,9 @@ class TrainConfig:
     seq_len: int = 512
     seed: int = 42
 
-    # バッチ・メモリ安全設定（実効バッチ = 4 * 28 = 112 / 57,344 tok/step）
-    batch_size: int = 4
-    grad_accum_steps: int = 28
+    # バッチ・メモリ安全設定（実効バッチ = 2 * 56 = 112 / 57,344 tok/step）
+    batch_size: int = 2
+    grad_accum_steps: int = 56
 
     # ループ回数サンプリング
     min_train_loops: int = 2

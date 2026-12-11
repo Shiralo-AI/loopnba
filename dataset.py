@@ -20,7 +20,7 @@ class HybridStreamLoader:
     def __init__(
         self,
         tokenizer,
-        batch_size: int = 4,
+        batch_size: int = 2,
         seq_len: int = 512,
         edu_ratio: float = 0.75,
         cosmo_ratio: float = 0.25,

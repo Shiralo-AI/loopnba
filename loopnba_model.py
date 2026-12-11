@@ -157,7 +157,7 @@ class SwiGLU(nn.Module):
 
 class MoELayer(nn.Module):
     """
-    mx.gather_mm による真のスパース Top-K MoE（7倍高速・省メモリ）
+    mx.gather_mm によるスパース Top-K MoE
     + DeepSeek-V3風 Auxiliary-Loss-Free Balancing（動的バイアス調整）
     """
     def __init__(self, cfg: ModelConfig):
@@ -167,18 +167,15 @@ class MoELayer(nn.Module):
         self.num_routed = cfg.num_routed_experts
         self.top_k = cfg.top_k
 
-        # 共有エキスパート（全トークン通過のため1つの大きなSwiGLUに統合して並列化）
         self.shared = SwiGLU(cfg.dim, cfg.moe_hidden_dim * cfg.num_shared_experts)
         self.router = nn.Linear(cfg.dim, self.num_routed, bias=False)
 
-        # ルーティング用エキスパート重み（gather_mm 用の3次元テンソル）
         s_in = 1.0 / math.sqrt(cfg.dim)
         s_out = 1.0 / math.sqrt(cfg.moe_hidden_dim)
         self.w1 = mx.random.uniform(-s_in, s_in, shape=(self.num_routed, cfg.dim, cfg.moe_hidden_dim))
         self.w3 = mx.random.uniform(-s_in, s_in, shape=(self.num_routed, cfg.dim, cfg.moe_hidden_dim))
         self.w2 = mx.random.uniform(-s_out, s_out, shape=(self.num_routed, cfg.moe_hidden_dim, cfg.dim))
 
-        # DeepSeek-V3 動的バイアス（勾配更新対象外）
         self.expert_bias = mx.zeros((self.num_routed,), dtype=mx.float32)
         self.freeze(keys=["expert_bias"], recurse=False)
 
@@ -188,19 +185,15 @@ class MoELayer(nn.Module):
 
         shared_out = self.shared(x_flat)
 
-        # 1. ルーター確率計算（float32で安定化）
         raw_probs = mx.softmax(self.router(x_flat).astype(mx.float32), axis=-1)
 
-        # 2. 選択時のみ動的バイアスを加算（出力重みにはバイアスを含めない）
         biased_scores = raw_probs + mx.stop_gradient(self.expert_bias)
         top_idx = mx.argpartition(-biased_scores, kth=self.top_k - 1, axis=-1)[..., :self.top_k]
         top_idx = mx.stop_gradient(top_idx)
 
-        # 3. ゲート重みは元の raw_probs から取得して正規化
         top_w = mx.take_along_axis(raw_probs, top_idx, axis=-1)
         top_w = (top_w / mx.sum(top_w, axis=-1, keepdims=True)).astype(x.dtype)
 
-        # 4. 選ばれた Top-K のみスパース行列積（全14エキスパート計算を廃止）
         x_exp = x_flat[:, None, None, :]  # (N, 1, 1, dim)
         h1 = mx.gather_mm(x_exp, self.w1, rhs_indices=top_idx)
         h3 = mx.gather_mm(x_exp, self.w3, rhs_indices=top_idx)
@@ -208,7 +201,6 @@ class MoELayer(nn.Module):
         routed_k = mx.gather_mm(act, self.w2, rhs_indices=top_idx).squeeze(2)  # (N, top_k, dim)
         routed_out = mx.sum(routed_k * top_w[..., None], axis=1)
 
-        # 5. エキスパート選択回数を集計（動的バイアス更新用）
         one_hot = mx.equal(top_idx[..., None], mx.arange(self.num_routed))
         expert_counts = mx.stop_gradient(mx.sum(one_hot.astype(mx.float32), axis=(0, 1)))
 
@@ -216,7 +208,6 @@ class MoELayer(nn.Module):
         return out, expert_counts
 
     def update_bias(self, total_counts: mx.array, update_rate: float):
-        """過剰に選ばれたエキスパートのバイアスを下げ、選ばれにくいもののバイアスを上げる"""
         avg_count = mx.mean(total_counts)
         error = avg_count - total_counts
         self.expert_bias = self.expert_bias + update_rate * mx.sign(error)
@@ -282,7 +273,6 @@ class HybridLoopedDiffusionLM(nn.Module):
         loops = num_loops or self.cfg.default_loops
         x = self.embed(noisy_ids) + block_ctx
 
-        # 層ごとの選択カウントをループ全体で合算
         layer_counts = [mx.zeros((self.cfg.num_routed_experts,), dtype=mx.float32) for _ in self.core_layers]
         for step in range(loops):
             s_emb = self.step_emb(mx.array([step]))
@@ -294,7 +284,6 @@ class HybridLoopedDiffusionLM(nn.Module):
         return logits, layer_counts
 
     def update_moe_biases(self, accum_layer_counts: list, update_rate: float):
-        """全コア層のMoE動的バイアスを一括更新"""
         for layer, counts in zip(self.core_layers, accum_layer_counts):
             layer.moe.update_bias(counts, update_rate)
 
@@ -372,7 +361,6 @@ if __name__ == "__main__":
     cfg = ModelConfig()
     model = HybridLoopedDiffusionLM(cfg)
     model.set_dtype(mx.bfloat16)
-    # 動的バイアスはfloat32のまま維持
     for layer in model.core_layers:
         layer.moe.expert_bias = layer.moe.expert_bias.astype(mx.float32)
     mx.eval(model.parameters())
@@ -380,6 +368,7 @@ if __name__ == "__main__":
     total = sum(v.size for _, v in nn.utils.tree_flatten(model.parameters()))
     print(f"Total Parameters: {total / 1e6:.2f}M")
 
+    model.eval()
     prompt = mx.random.randint(1, cfg.vocab_size, (1, 32))
     out = model.generate_diffusion(prompt, num_blocks_to_gen=2, denoise_steps=4)
     mx.eval(out)
