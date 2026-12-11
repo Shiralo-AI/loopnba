@@ -124,11 +124,10 @@ def create_token_stream(tokenizer, cfg: TrainConfig, epoch_seed: int) -> Iterato
 
 
 def make_diffusion_batch(clean_ids: mx.array, mask_token_id: int):
-    """ブロック拡散のランダムマスクノイズと重み 1/t を生成"""
+    """ブロック拡散のランダムマスクノイズと重み 1/t を生成（100%マスク状態も学習）"""
     B, _ = clean_ids.shape
-    t = mx.random.uniform(0.15, 0.95, shape=(B, 1), dtype=mx.float32)
+    t = mx.random.uniform(0.10, 1.00, shape=(B, 1), dtype=mx.float32)
     mask_bool = mx.random.uniform(0.0, 1.0, shape=clean_ids.shape) < t
-    # 各行で最低1トークンはマスクされるように保証
     first_col = mx.zeros_like(mask_bool).at[:, 0].add(True)
     mask_bool = mx.where(mx.sum(mask_bool.astype(mx.int32), axis=-1, keepdims=True) == 0, first_col, mask_bool)
     noisy_ids = mx.where(mask_bool, mask_token_id, clean_ids)
@@ -151,7 +150,7 @@ def evaluate_and_sample(
     for clean_ids in val_batches:
         noisy_ids, mask_bool, _ = make_diffusion_batch(clean_ids, model_cfg.mask_token_id)
         logits, _ = model(clean_ids, noisy_ids, num_loops=model_cfg.default_loops)
-        ce = nn.losses.cross_entropy(logits.astype(mx.float32), clean_ids, reduction="none")
+        ce = nn.losses.cross_entropy(logits, clean_ids, reduction="none")
         mask_f = mask_bool.astype(mx.float32)
         loss_val = mx.sum(ce * mask_f) / mx.maximum(mx.sum(mask_f), 1.0)
         mx.eval(loss_val)
@@ -160,7 +159,6 @@ def evaluate_and_sample(
     avg_val_loss = sum(val_losses) / max(1, len(val_losses))
     print(f"\n[Step {step}] Val Loss: {avg_val_loss:.3f} | Imbalance: {last_imb:.2f}x | Seen: {seen_tokens / 1e9:.3f}B")
 
-    # 固定プロンプトで成長具合をサンプリング
     prompt_text = "In science and mathematics, the fundamental principle behind"
     bos_id = tokenizer.bos_token_id if tokenizer.bos_token_id is not None else 1
     p_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
@@ -233,7 +231,6 @@ def main():
             seen_tokens = meta.get("seen_tokens", 0)
         print(f"Resumed from step {start_step} (seen={seen_tokens / 1e9:.3f}B)")
 
-    # 固定検証データ（8バッチ）を作成
     val_stream = create_token_stream(tokenizer, train_cfg, epoch_seed=9999)
     val_batches = []
     for _ in range(8):
@@ -286,7 +283,6 @@ def main():
                 (loss, layer_counts), grads = loss_and_grad_fn(
                     model, clean_ids, noisy_ids, mask_bool, inv_t, loops
                 )
-                step_loss += float(loss.item()) / train_cfg.grad_accum_steps
 
                 if accum_grads is None:
                     accum_grads = grads
@@ -296,7 +292,8 @@ def main():
                 for idx in range(len(accum_counts)):
                     accum_counts[idx] = accum_counts[idx] + layer_counts[idx]
 
-                mx.eval(accum_grads, accum_counts)
+                mx.eval(loss, accum_grads, accum_counts)
+                step_loss += float(loss.item()) / train_cfg.grad_accum_steps
 
             accum_grads = tree_map(lambda g: g / train_cfg.grad_accum_steps, accum_grads)
             accum_grads, _ = optim.clip_grad_norm(accum_grads, train_cfg.max_grad_norm)
@@ -304,7 +301,6 @@ def main():
             model.update_moe_biases(accum_counts, train_cfg.bias_update_rate)
             mx.eval(model.parameters(), optimizer.state)
 
-            # ループ別カウントの合計から全層の平均 Imbalance を算出
             imbs = []
             for counts in accum_counts:
                 active_counts = mx.sum(counts[: train_cfg.max_train_loops], axis=0)

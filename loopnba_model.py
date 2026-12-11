@@ -28,9 +28,11 @@ class Mamba2Block(nn.Module):
             kernel_size=self.d_conv, groups=self.conv_dim, bias=True
         )
 
-        self.A_log = mx.log(mx.random.uniform(1.0, 16.0, shape=(self.n_heads,)))
+        # 公式 Mamba-2 準拠の時間減衰初期化（16トークン先まで文脈を確実に保持）
+        self.A_log = mx.log(mx.random.uniform(1.0, 4.0, shape=(self.n_heads,)))
         self.D = mx.ones((self.n_heads,))
-        self.dt_bias = mx.zeros((self.n_heads,))
+        dt_init = mx.exp(mx.random.uniform(math.log(0.001), math.log(0.1), shape=(self.n_heads,)))
+        self.dt_bias = mx.log(mx.expm1(dt_init))
 
         self.out_norm = nn.RMSNorm(self.d_inner, eps=cfg.norm_eps)
         self.out_proj = nn.Linear(self.d_inner, cfg.dim, bias=False)
@@ -240,7 +242,7 @@ class MoELayer(nn.Module):
         avg_count = mx.mean(total_counts, axis=-1, keepdims=True)
         error = avg_count - total_counts
         new_bias = self.expert_bias.astype(mx.float32) + active_loops * update_rate * mx.sign(error)
-        self.expert_bias = mx.clip(new_bias, -0.25, 0.25)
+        self.expert_bias = mx.clip(new_bias, -0.30, 0.30)
 
 
 class LoopedCoreBlock(nn.Module):
@@ -390,7 +392,7 @@ class HybridLoopedDiffusionLM(nn.Module):
         inv_t: mx.array,
         num_loops: int,
     ) -> Tuple[mx.array, list]:
-        """PonderNet 方式で言語復元ロスと動的 Halt を同時学習するヘルパー"""
+        """語彙ロジット計算を最終ループ1回のみに抑えつつ、隠れ状態の収束度から動的 Halt を学習"""
         B, L = clean_ids.shape
         blk = self.block_size
         n_blocks = L // blk
@@ -398,11 +400,36 @@ class HybridLoopedDiffusionLM(nn.Module):
         ctx_blocks = self._get_shifted_block_ctx(clean_ids)
         noisy_blocks = noisy_ids.reshape(B * n_blocks, blk)
 
-        all_logits, all_halt_logits, layer_counts = self.denoise_blocks(
-            noisy_blocks, ctx_blocks, num_loops=num_loops, return_all_steps=True
-        )
+        x = self.embed(noisy_blocks) + ctx_blocks
+        layer_counts = [
+            mx.zeros((self.cfg.max_loops, self.cfg.num_routed_experts), dtype=mx.float32)
+            for _ in self.core_layers
+        ]
+        all_h = []
+        all_halt_logits = []
 
-        # PonderNet 停止確率分布の計算
+        for step in range(num_loops):
+            eff_idx = min(step, self.cfg.max_loops - 1)
+            s_emb = self.step_emb(mx.array([eff_idx]))
+            for idx, layer in enumerate(self.core_layers):
+                x, counts = layer(x, step_idx=eff_idx, step_emb=s_emb, mask=None)
+                layer_counts[idx] = layer_counts[idx].at[eff_idx].add(counts)
+
+            h_norm = self.norm_out(x)
+            all_h.append(h_norm)
+            all_halt_logits.append(self.halt_head(mx.mean(h_norm, axis=1)))
+
+        # 最終ループのみで語彙予測ロスを計算（32,768次元の計算を1回に削減しメモリ・速度を最適化）
+        final_logits = self.lm_head(all_h[-1])
+        targets_blk = clean_ids.reshape(B * n_blocks, blk)
+        mask_f = mask_bool.reshape(B * n_blocks, blk).astype(mx.float32)
+        inv_t_blk = mx.broadcast_to(inv_t[:, None], (B, n_blocks)).reshape(B * n_blocks)
+
+        ce = nn.losses.cross_entropy(final_logits, targets_blk, reduction="none")
+        blk_ce = mx.sum(ce * mask_f, axis=-1) / mx.maximum(mx.sum(mask_f, axis=-1), 1.0)
+        main_loss = mx.mean(blk_ce * inv_t_blk)
+
+        # PonderNet 停止分布 + 最終表現との差分による Halt 学習（両端に stop_gradient で思考崩壊を防止）
         halt_probs = [mx.sigmoid(hl.astype(mx.float32)) for hl in all_halt_logits]
         unhalted = mx.ones_like(halt_probs[0])
         step_weights = []
@@ -414,19 +441,12 @@ class HybridLoopedDiffusionLM(nn.Module):
                 unhalted = unhalted * (1.0 - halt_probs[s])
             step_weights.append(p_s)
 
-        # 各ループのブロック単位クロスエントロピー損失
-        targets_blk = clean_ids.reshape(B * n_blocks, blk)
-        mask_f = mask_bool.reshape(B * n_blocks, blk).astype(mx.float32)
-        inv_t_blk = mx.broadcast_to(inv_t[:, None], (B, n_blocks)).reshape(B * n_blocks)
-
-        total_task_loss = mx.array(0.0, dtype=mx.float32)
+        h_target = mx.stop_gradient(all_h[-1].astype(mx.float32))
+        halt_refine_loss = mx.array(0.0, dtype=mx.float32)
         for s in range(num_loops):
-            ce = nn.losses.cross_entropy(all_logits[s], targets_blk, reduction="none")
-            blk_ce = mx.sum(ce * mask_f, axis=-1) / mx.maximum(mx.sum(mask_f, axis=-1), 1.0)
-            weighted_blk_loss = blk_ce * inv_t_blk
-            total_task_loss = total_task_loss + mx.mean(step_weights[s][:, 0] * weighted_blk_loss)
+            diff = mx.stop_gradient(mx.mean((all_h[s].astype(mx.float32) - h_target) ** 2, axis=(1, 2)))
+            halt_refine_loss = halt_refine_loss + mx.mean(step_weights[s][:, 0] * diff)
 
-        # 幾何分布事前分布との KL ダイバージェンス（Halt崩壊の防止）
         prior_p = getattr(self.cfg, "halt_prior_p", 0.35)
         kl_weight = getattr(self.cfg, "halt_kl_weight", 0.02)
         kl_loss = mx.array(0.0, dtype=mx.float32)
@@ -437,7 +457,8 @@ class HybridLoopedDiffusionLM(nn.Module):
             p_s = mx.clip(step_weights[s], 1e-6, 1.0)
             kl_loss = kl_loss + mx.mean(p_s * (mx.log(p_s) - math.log(max(prior_s, 1e-6))))
 
-        return total_task_loss + kl_weight * kl_loss, layer_counts
+        total_loss = main_loss + 0.5 * halt_refine_loss + kl_weight * kl_loss
+        return total_loss, layer_counts
 
     def generate_diffusion(
         self,

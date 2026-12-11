@@ -56,7 +56,7 @@ class TrainConfig:
     adamw_lr: float = 4e-4
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
-    bias_update_rate: float = 1e-3
+    bias_update_rate: float = 2e-3
 
     # 100Mモデル Chinchilla最適（57,344 tok/step × 35,000 = 約2.01Bトークン）
     num_epochs: int = 10
