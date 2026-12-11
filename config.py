@@ -28,6 +28,9 @@ class ModelConfig:
     num_routed_experts: int = 12
     top_k: int = 2
     norm_eps: float = 1e-5
+    # 動的打ち切り（Halt / PonderNet正則化）
+    halt_prior_p: float = 0.35
+    halt_kl_weight: float = 0.02
 
 
 @dataclass
@@ -48,12 +51,12 @@ class TrainConfig:
     max_train_loops: int = 3
 
     # Optimizer (Muon) & Loss-Free MoE バイアス更新率
-    muon_lr: float = 4e-3
-    min_muon_lr: float = 4e-4
+    muon_lr: float = 2e-3
+    min_muon_lr: float = 2e-4
     adamw_lr: float = 4e-4
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
-    bias_update_rate: float = 5e-3
+    bias_update_rate: float = 1e-3
 
     # 100Mモデル Chinchilla最適（57,344 tok/step × 35,000 = 約2.01Bトークン）
     num_epochs: int = 10

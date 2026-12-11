@@ -157,14 +157,14 @@ class SwiGLU(nn.Module):
 
 class MoELayer(nn.Module):
     """
-    Capacity-based Batched Matmul によるスパース Top-K MoE
-    （Top-2の担当トークンだけを計算しつつ、gather_mmの逆伝播メモリ爆発を回避）
+    ループ専用 expert_bias + Router Conditioning 付きスパース Top-K MoE
     """
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.dim = cfg.dim
         self.hidden_dim = cfg.moe_hidden_dim
         self.num_routed = cfg.num_routed_experts
+        self.max_loops = cfg.max_loops
         self.top_k = cfg.top_k
         self.capacity_factor = 1.6
 
@@ -177,10 +177,11 @@ class MoELayer(nn.Module):
         self.w3 = mx.random.uniform(-s_in, s_in, shape=(self.num_routed, cfg.dim, cfg.moe_hidden_dim))
         self.w2 = mx.random.uniform(-s_out, s_out, shape=(self.num_routed, cfg.moe_hidden_dim, cfg.dim))
 
-        self.expert_bias = mx.zeros((self.num_routed,), dtype=mx.float32)
+        # ループ番号ごとの独立バイアス (max_loops, E)
+        self.expert_bias = mx.zeros((self.max_loops, self.num_routed), dtype=mx.float32)
         self.freeze(keys=["expert_bias"], recurse=False)
 
-    def __call__(self, x: mx.array) -> Tuple[mx.array, mx.array]:
+    def __call__(self, x: mx.array, step_idx: int, step_emb: mx.array) -> Tuple[mx.array, mx.array]:
         orig_shape = x.shape
         x_flat = x.reshape(-1, self.dim)
         N = x_flat.shape[0]
@@ -189,9 +190,13 @@ class MoELayer(nn.Module):
 
         shared_out = self.shared(x_flat)
 
-        # 1. ルーターでTop-Kエキスパートを決定
-        raw_probs = mx.softmax(self.router(x_flat).astype(mx.float32), axis=-1)
-        biased_scores = raw_probs + mx.stop_gradient(self.expert_bias)
+        # Router Conditioning: 現在のループ埋め込みをルーターに直接見せる
+        router_in = x_flat + step_emb.astype(x_flat.dtype)
+        raw_probs = mx.softmax(self.router(router_in).astype(mx.float32), axis=-1)
+
+        # ループ専用のバイアスを適用（float32保証）
+        step_bias = mx.stop_gradient(self.expert_bias[step_idx].astype(mx.float32))
+        biased_scores = raw_probs + step_bias
         top_idx = mx.argpartition(-biased_scores, kth=K - 1, axis=-1)[..., :K]
         top_idx = mx.stop_gradient(top_idx)
 
@@ -201,30 +206,28 @@ class MoELayer(nn.Module):
         one_hot = mx.equal(top_idx[..., None], mx.arange(E))
         expert_counts = mx.stop_gradient(mx.sum(one_hot.astype(mx.float32), axis=(0, 1)))
 
-        # 2. 各エキスパートの担当トークンだけを固定定員 C にディスパッチ
+        # 各エキスパートの担当トークンだけを固定定員 C にディスパッチ
         M = N * K
         capacity = N if N <= 64 else min(N, max(4, int(math.ceil((M / E) * self.capacity_factor))))
 
-        flat_token_idx = mx.repeat(mx.arange(N), K)   # (M,)
-        flat_expert_idx = top_idx.reshape(-1)         # (M,)
-        flat_weights = top_w.reshape(-1)              # (M,)
+        flat_token_idx = mx.repeat(mx.arange(N), K)
+        flat_expert_idx = top_idx.reshape(-1)
+        flat_weights = top_w.reshape(-1)
 
-        is_expert = mx.equal(mx.arange(E)[:, None], flat_expert_idx[None, :])  # (E, M)
-        order = mx.argpartition(-is_expert.astype(mx.int32), kth=capacity - 1, axis=-1)[:, :capacity]  # (E, C)
-        valid_mask = mx.take_along_axis(is_expert, order, axis=-1)              # (E, C)           
+        is_expert = mx.equal(mx.arange(E)[:, None], flat_expert_idx[None, :])
+        order = mx.argpartition(-is_expert.astype(mx.int32), kth=capacity - 1, axis=-1)[:, :capacity]
+        valid_mask = mx.take_along_axis(is_expert, order, axis=-1)
 
-        selected_tokens = flat_token_idx[order]  # (E, C)
+        selected_tokens = flat_token_idx[order]
         selected_w = mx.take_along_axis(mx.broadcast_to(flat_weights[None, :], (E, M)), order, axis=-1)
         selected_w = mx.where(valid_mask, selected_w, 0.0).astype(x.dtype)
 
-        # 3. 選ばれた担当分だけを標準 Batched Matmul (@) で計算
-        x_dispatched = x_flat[selected_tokens]  # (E, C, dim)
+        x_dispatched = x_flat[selected_tokens]
         h1 = x_dispatched @ self.w1
         h3 = x_dispatched @ self.w3
         act = nn.silu(h1) * h3
-        y_weighted = (act @ self.w2) * selected_w[..., None]  # (E, C, dim)
+        y_weighted = (act @ self.w2) * selected_w[..., None]
 
-        # 4. 元のトークン位置に加算して戻す
         routed_out = mx.zeros((N, self.dim), dtype=x.dtype)
         routed_out = routed_out.at[selected_tokens.reshape(-1)].add(y_weighted.reshape(-1, self.dim))
 
@@ -232,13 +235,16 @@ class MoELayer(nn.Module):
         return out, expert_counts
 
     def update_bias(self, total_counts: mx.array, update_rate: float):
-        avg_count = mx.mean(total_counts)
+        """total_counts: (max_loops, E) をループごとに独立更新＋クリップ"""
+        active_loops = (mx.sum(total_counts, axis=-1, keepdims=True) > 0).astype(mx.float32)
+        avg_count = mx.mean(total_counts, axis=-1, keepdims=True)
         error = avg_count - total_counts
-        self.expert_bias = self.expert_bias + update_rate * mx.sign(error)
+        new_bias = self.expert_bias.astype(mx.float32) + active_loops * update_rate * mx.sign(error)
+        self.expert_bias = mx.clip(new_bias, -0.25, 0.25)
 
 
 class LoopedCoreBlock(nn.Module):
-    """ブロック内を双方向デノイズするループコア（GQA + Loss-Free MoE）"""
+    """ブロック内を双方向デノイズするループコア（GQA + ループ対応 MoE）"""
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.norm1 = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps)
@@ -246,16 +252,21 @@ class LoopedCoreBlock(nn.Module):
         self.norm2 = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps)
         self.moe = MoELayer(cfg)
 
-    def __call__(self, x: mx.array, step_emb: mx.array, mask: Optional[mx.array] = None) -> Tuple[mx.array, mx.array]:
+    def __call__(
+        self,
+        x: mx.array,
+        step_idx: int,
+        step_emb: mx.array,
+        mask: Optional[mx.array] = None,
+    ) -> Tuple[mx.array, mx.array]:
         x = x + self.attn(self.norm1(x + step_emb), mask=mask)
-        moe_out, expert_counts = self.moe(self.norm2(x))
+        moe_out, expert_counts = self.moe(self.norm2(x), step_idx=step_idx, step_emb=step_emb)
         return x + moe_out, expert_counts
 
 
 class HybridLoopedDiffusionLM(nn.Module):
     """
-    Mamba-2（因果的コンテキスト圧縮: O(1)メモリ）
-    + Looped MoE Transformer（ブロック内双方向Masked Diffusionデノイズ）
+    Mamba-2 + Looped MoE Transformer（ユーザー調整可能 Halt 付き Block Diffusion）
     """
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -275,9 +286,12 @@ class HybridLoopedDiffusionLM(nn.Module):
         self.norm_out = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps)
         self.lm_head = nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
 
-        # 推論用の固定シェイプ関数のみコンパイル
+        # 動的打ち切り（Halt）判定ヘッド（初期バイアスを負にして学習初期の早すぎる停止を防ぐ）
+        self.halt_head = nn.Linear(cfg.dim, 1, bias=True)
+        self.halt_head.bias = mx.array([-1.5])
+
         self._compiled_encode = mx.compile(self.encode_context)
-        self._compiled_denoise = mx.compile(self.denoise_blocks)
+        self._compiled_denoise_step = mx.compile(self.denoise_single_loop)
 
     def encode_context(self, clean_ids: mx.array, states: Optional[list] = None) -> Tuple[mx.array, list]:
         h = self.embed(clean_ids)
@@ -288,28 +302,70 @@ class HybridLoopedDiffusionLM(nn.Module):
             next_states.append(next_st)
         return self.ctx_proj(h), next_states
 
+    def denoise_single_loop(
+        self,
+        x: mx.array,
+        step_idx: int,
+    ) -> Tuple[mx.array, mx.array, mx.array, list]:
+        """1ループ分のコア処理＋出力ロジット＋Haltロジットを返す（推論時の動的Halt用）"""
+        eff_idx = min(step_idx, self.cfg.max_loops - 1)
+        s_emb = self.step_emb(mx.array([eff_idx]))
+        step_counts = []
+        for layer in self.core_layers:
+            x, counts = layer(x, step_idx=eff_idx, step_emb=s_emb, mask=None)
+            step_counts.append(counts)
+
+        h_norm = self.norm_out(x)
+        logits = self.lm_head(h_norm)
+        halt_logit = self.halt_head(mx.mean(h_norm, axis=1))  # (B_blk, 1)
+        return x, logits, halt_logit, step_counts
+
     def denoise_blocks(
         self,
         noisy_ids: mx.array,
         block_ctx: mx.array,
         num_loops: Optional[int] = None,
-    ) -> Tuple[mx.array, list]:
+        return_all_steps: bool = False,
+    ):
         loops = num_loops or self.cfg.default_loops
         x = self.embed(noisy_ids) + block_ctx
 
-        layer_counts = [mx.zeros((self.cfg.num_routed_experts,), dtype=mx.float32) for _ in self.core_layers]
-        for step in range(loops):
-            s_emb = self.step_emb(mx.array([step]))
-            for idx, layer in enumerate(self.core_layers):
-                x, counts = layer(x, s_emb, mask=None)
-                layer_counts[idx] = layer_counts[idx] + counts
+        layer_counts = [
+            mx.zeros((self.cfg.max_loops, self.cfg.num_routed_experts), dtype=mx.float32)
+            for _ in self.core_layers
+        ]
+        all_logits = []
+        all_halt_logits = []
 
-        logits = self.lm_head(self.norm_out(x))
+        for step in range(loops):
+            eff_idx = min(step, self.cfg.max_loops - 1)
+            x, logits, halt_logit, step_counts = self.denoise_single_loop(x, eff_idx)
+            for idx, counts in enumerate(step_counts):
+                layer_counts[idx] = layer_counts[idx].at[eff_idx].add(counts)
+            if return_all_steps:
+                all_logits.append(logits)
+                all_halt_logits.append(halt_logit)
+
+        if return_all_steps:
+            return all_logits, all_halt_logits, layer_counts
         return logits, layer_counts
 
     def update_moe_biases(self, accum_layer_counts: list, update_rate: float):
         for layer, counts in zip(self.core_layers, accum_layer_counts):
             layer.moe.update_bias(counts, update_rate)
+
+    def _get_shifted_block_ctx(self, clean_ids: mx.array) -> mx.array:
+        B, L = clean_ids.shape
+        blk = self.block_size
+        n_blocks = L // blk
+
+        full_ctx, _ = self.encode_context(clean_ids)
+        block_end_ctx = full_ctx.reshape(B, n_blocks, blk, self.cfg.dim)[:, :, -1:, :]
+        bos_blk = mx.broadcast_to(self.bos_ctx[:, :1, :].astype(full_ctx.dtype), (B, 1, 1, self.cfg.dim))
+        shifted_end_ctx = mx.concatenate([bos_blk, block_end_ctx[:, :-1, :, :]], axis=1)
+        return mx.broadcast_to(shifted_end_ctx, (B, n_blocks, blk, self.cfg.dim)).reshape(
+            B * n_blocks, blk, self.cfg.dim
+        )
 
     def __call__(
         self,
@@ -320,26 +376,84 @@ class HybridLoopedDiffusionLM(nn.Module):
         B, L = clean_ids.shape
         blk = self.block_size
         assert L % blk == 0, f"seq_len ({L}) must be divisible by block_size ({blk})"
-        n_blocks = L // blk
-
-        full_ctx, _ = self.encode_context(clean_ids)
-        bos = mx.broadcast_to(self.bos_ctx.astype(full_ctx.dtype), (B, blk, self.cfg.dim))
-        shifted_ctx = mx.concatenate([bos, full_ctx[:, :-blk, :]], axis=1)
-
-        noisy_blocks = noisy_ids.reshape(B * n_blocks, blk)
-        ctx_blocks = shifted_ctx.reshape(B * n_blocks, blk, self.cfg.dim)
+        ctx_blocks = self._get_shifted_block_ctx(clean_ids)
+        noisy_blocks = noisy_ids.reshape(-1, blk)
 
         logits, layer_counts = self.denoise_blocks(noisy_blocks, ctx_blocks, num_loops=num_loops)
         return logits.reshape(B, L, self.cfg.vocab_size), layer_counts
+
+    def compute_loss_with_halt(
+        self,
+        clean_ids: mx.array,
+        noisy_ids: mx.array,
+        mask_bool: mx.array,
+        inv_t: mx.array,
+        num_loops: int,
+    ) -> Tuple[mx.array, list]:
+        """PonderNet 方式で言語復元ロスと動的 Halt を同時学習するヘルパー"""
+        B, L = clean_ids.shape
+        blk = self.block_size
+        n_blocks = L // blk
+
+        ctx_blocks = self._get_shifted_block_ctx(clean_ids)
+        noisy_blocks = noisy_ids.reshape(B * n_blocks, blk)
+
+        all_logits, all_halt_logits, layer_counts = self.denoise_blocks(
+            noisy_blocks, ctx_blocks, num_loops=num_loops, return_all_steps=True
+        )
+
+        # PonderNet 停止確率分布の計算
+        halt_probs = [mx.sigmoid(hl.astype(mx.float32)) for hl in all_halt_logits]
+        unhalted = mx.ones_like(halt_probs[0])
+        step_weights = []
+        for s in range(num_loops):
+            if s == num_loops - 1:
+                p_s = unhalted
+            else:
+                p_s = unhalted * halt_probs[s]
+                unhalted = unhalted * (1.0 - halt_probs[s])
+            step_weights.append(p_s)
+
+        # 各ループのブロック単位クロスエントロピー損失
+        targets_blk = clean_ids.reshape(B * n_blocks, blk)
+        mask_f = mask_bool.reshape(B * n_blocks, blk).astype(mx.float32)
+        inv_t_blk = mx.broadcast_to(inv_t[:, None], (B, n_blocks)).reshape(B * n_blocks)
+
+        total_task_loss = mx.array(0.0, dtype=mx.float32)
+        for s in range(num_loops):
+            ce = nn.losses.cross_entropy(all_logits[s], targets_blk, reduction="none")
+            blk_ce = mx.sum(ce * mask_f, axis=-1) / mx.maximum(mx.sum(mask_f, axis=-1), 1.0)
+            weighted_blk_loss = blk_ce * inv_t_blk
+            total_task_loss = total_task_loss + mx.mean(step_weights[s][:, 0] * weighted_blk_loss)
+
+        # 幾何分布事前分布との KL ダイバージェンス（Halt崩壊の防止）
+        prior_p = getattr(self.cfg, "halt_prior_p", 0.35)
+        kl_weight = getattr(self.cfg, "halt_kl_weight", 0.02)
+        kl_loss = mx.array(0.0, dtype=mx.float32)
+        rem_prior = 1.0
+        for s in range(num_loops):
+            prior_s = rem_prior if s == num_loops - 1 else rem_prior * prior_p
+            rem_prior *= (1.0 - prior_p)
+            p_s = mx.clip(step_weights[s], 1e-6, 1.0)
+            kl_loss = kl_loss + mx.mean(p_s * (mx.log(p_s) - math.log(max(prior_s, 1e-6))))
+
+        return total_task_loss + kl_weight * kl_loss, layer_counts
 
     def generate_diffusion(
         self,
         prompt_ids: mx.array,
         num_blocks_to_gen: int = 4,
-        denoise_steps: int = 4,
-        loops_per_step: int = 2,
-        temperature: float = 0.8,
+        denoise_steps: int = 8,
+        loops_per_step: int = 4,
+        temperature: float = 0.7,
+        halt_threshold: float = 0.6,
     ) -> mx.array:
+        """
+        halt_threshold:
+          - 0.3〜0.4: 自信がある箇所は1〜2ループで即打ち切り（爆速モード）
+          - 0.6〜0.7: バランス型（標準）
+          - 1.0: Halt無効（必ず loops_per_step 回フル思考）
+        """
         B, L_prompt = prompt_ids.shape
         blk = self.block_size
         dtype = self.embed.weight.dtype
@@ -357,9 +471,22 @@ class HybridLoopedDiffusionLM(nn.Module):
         for _ in range(num_blocks_to_gen):
             tokens = mx.full((B, blk), self.mask_token_id, dtype=mx.int32)
             is_masked = mx.ones((B, blk), dtype=mx.bool_)
+            step_ctx = mx.broadcast_to(curr_ctx[:, -1:, :], (B, blk, self.cfg.dim))
 
             for step in range(denoise_steps):
-                logits, _ = self._compiled_denoise(tokens, curr_ctx, loops_per_step)
+                x = self.embed(tokens) + step_ctx
+                cum_halt = 0.0
+                rem_prob = 1.0
+
+                for loop_idx in range(loops_per_step):
+                    x, logits, halt_logit, _ = self._compiled_denoise_step(x, loop_idx)
+                    if halt_threshold < 1.0 and loop_idx < loops_per_step - 1:
+                        h_prob = float(mx.mean(mx.sigmoid(halt_logit.astype(mx.float32))).item())
+                        cum_halt += rem_prob * h_prob
+                        rem_prob *= (1.0 - h_prob)
+                        if cum_halt >= halt_threshold:
+                            break
+
                 logits_f32 = logits.astype(mx.float32) / max(temperature, 1e-5)
                 probs = mx.softmax(logits_f32, axis=-1)
                 sampled = mx.random.categorical(logits_f32)
@@ -394,6 +521,6 @@ if __name__ == "__main__":
 
     model.eval()
     prompt = mx.random.randint(1, cfg.vocab_size, (1, 32))
-    out = model.generate_diffusion(prompt, num_blocks_to_gen=2, denoise_steps=4)
+    out = model.generate_diffusion(prompt, num_blocks_to_gen=2, denoise_steps=4, halt_threshold=0.6)
     mx.eval(out)
     print(f"Sparse MoE Diffusion Output shape: {out.shape}")

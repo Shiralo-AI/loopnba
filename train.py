@@ -1,298 +1,339 @@
-import os
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
-
 import json
-import time
 import math
 import random
-import inspect
+import time
+from pathlib import Path
+from typing import Iterator, List
+
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
-from mlx.utils import tree_map, tree_flatten, tree_unflatten
+from mlx.utils import tree_flatten, tree_map
+from datasets import load_dataset
 from tqdm import tqdm
+from transformers import AutoTokenizer
 
 from config import ModelConfig, TrainConfig
 from loopnba_model import HybridLoopedDiffusionLM
-from dataset import get_tokenizer, HybridStreamLoader
 
 
-def make_diffusion_batch(x: mx.array, block_size: int = 16, mask_id: int = 0):
-    """ブロックごとにランダムなマスク率 t ~ U(0.15, 1.0) で [MASK] 化する"""
-    B, L = x.shape
-    n_blocks = L // block_size
-    t = mx.random.uniform(0.15, 1.0, shape=(B, n_blocks, 1))
-    rand = mx.random.uniform(shape=(B, n_blocks, block_size))
-    mask = (rand < t).reshape(B, L)
-    noisy_x = mx.where(mask, mask_id, x)
-    loss_weight = (1.0 / mx.broadcast_to(t, (B, n_blocks, block_size))).reshape(B, L)
-    return noisy_x, mask, loss_weight
+class SimpleMuon(optim.Optimizer):
+    """mlx.optimizers.Muon が未搭載の環境向け Newton-Schulz 直交化 Muon"""
+    def __init__(self, learning_rate: float = 2e-3, momentum: float = 0.95, ns_steps: int = 5):
+        super().__init__()
+        self.learning_rate = learning_rate
+        self.momentum = momentum
+        self.ns_steps = ns_steps
+
+    def init_single(self, parameter: mx.array, state: dict):
+        state["v"] = mx.zeros_like(parameter)
+
+    def _zeropower_via_newtonschulz5(self, G: mx.array) -> mx.array:
+        a, b, c = 3.4445, -4.7750, 2.0315
+        X = G.astype(mx.bfloat16)
+        transposed = False
+        if X.shape[0] > X.shape[1]:
+            X = X.T
+            transposed = True
+        X = X / (mx.linalg.norm(X) + 1e-7)
+        for _ in range(self.ns_steps):
+            A = X @ X.T
+            B = b * A + c * (A @ A)
+            X = a * X + B @ X
+        if transposed:
+            X = X.T
+        return X.astype(G.dtype)
+
+    def apply_single(self, gradient: mx.array, parameter: mx.array, state: dict):
+        v = self.momentum * state["v"] + gradient
+        state["v"] = v
+        g = gradient + self.momentum * v
+        if g.ndim == 2 and min(g.shape) >= 8:
+            orth = self._zeropower_via_newtonschulz5(g)
+            scale = max(1.0, g.shape[0] / g.shape[1]) ** 0.5
+            return parameter - self.learning_rate * scale * orth
+        return parameter - self.learning_rate * g
 
 
-def compute_loss(model: HybridLoopedDiffusionLM, x: mx.array, num_loops: int):
-    """巨大logitsのfloat32変換を避け、bfloat16のままCEを計算してメモリスパイクを抑制"""
-    noisy_x, mask, loss_weight = make_diffusion_batch(x, model.block_size, model.mask_token_id)
-    logits, layer_counts = model(x, noisy_x, num_loops=num_loops)
+def build_optimizer(model: HybridLoopedDiffusionLM, cfg: TrainConfig):
+    """2D隠れ層重みはMuon、埋め込み・1DパラメータはAdamWで最適化"""
+    MuonCls = getattr(optim, "Muon", SimpleMuon)
+    muon_opt = MuonCls(learning_rate=cfg.muon_lr)
+    adamw_opt = optim.AdamW(learning_rate=cfg.adamw_lr, weight_decay=cfg.weight_decay)
 
-    per_tok_ce = nn.losses.cross_entropy(logits, x, reduction="none").astype(mx.float32)
-    mask_f = mask.astype(mx.float32)
-    ce_loss = mx.sum(per_tok_ce * loss_weight * mask_f) / mx.maximum(mx.sum(mask_f), 1.0)
-    return ce_loss, layer_counts
+    def is_muon_param(path: str, param: mx.array) -> bool:
+        if param.ndim != 2 or min(param.shape) < 8:
+            return False
+        if "embed" in path or "lm_head" in path or "step_emb" in path:
+            return False
+        return True
 
-
-def get_lr(step: int, warmup_steps: int, max_steps: int, max_lr: float, min_lr: float) -> float:
-    if step < warmup_steps:
-        return max_lr * (step + 1) / warmup_steps
-    progress = min(1.0, (step - warmup_steps) / max(1, max_steps - warmup_steps))
-    return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
-
-
-def build_optimizer(t_cfg: TrainConfig) -> optim.Muon:
-    sig = inspect.signature(optim.Muon.__init__)
-    kwargs = {
-        "learning_rate": t_cfg.muon_lr,
-        "weight_decay": t_cfg.weight_decay,
-    }
-    if "adamw_lr" in sig.parameters:
-        kwargs["adamw_lr"] = t_cfg.adamw_lr
-    return optim.Muon(**kwargs)
-
-
-def save_checkpoint(save_dir: str, tag: str, model: HybridLoopedDiffusionLM, optimizer: optim.Muon, step: int, epoch: int):
-    ckpt_dir = os.path.join(save_dir, tag)
-    os.makedirs(ckpt_dir, exist_ok=True)
-    model.save_weights(os.path.join(ckpt_dir, "model.safetensors"))
-
-    flat_opt = dict(tree_flatten(optimizer.state))
-    if flat_opt:
-        mx.save_safetensors(os.path.join(ckpt_dir, "optimizer.safetensors"), flat_opt)
-
-    with open(os.path.join(ckpt_dir, "state.json"), "w") as f:
-        json.dump({"step": step, "epoch": epoch}, f)
-
-
-def load_checkpoint(save_dir: str, tag: str, model: HybridLoopedDiffusionLM, optimizer: optim.Muon) -> tuple[int, int]:
-    ckpt_dir = os.path.join(save_dir, tag)
-    state_path = os.path.join(ckpt_dir, "state.json")
-    if not os.path.exists(state_path):
-        return 0, 1
-
-    with open(state_path, "r") as f:
-        state = json.load(f)
-
-    model.load_weights(os.path.join(ckpt_dir, "model.safetensors"))
-
-    opt_path = os.path.join(ckpt_dir, "optimizer.safetensors")
-    if os.path.exists(opt_path):
-        loaded_opt = mx.load(opt_path)
-        optimizer.state = tree_unflatten(list(loaded_opt.items()))
-
-    return state["step"] + 1, state.get("epoch", 1)
-
-
-def make_loader(tokenizer, t_cfg: TrainConfig, seed: int):
-    loader = HybridStreamLoader(
-        tokenizer,
-        batch_size=t_cfg.batch_size,
-        seq_len=t_cfg.seq_len,
-        edu_ratio=t_cfg.edu_ratio,
-        cosmo_ratio=t_cfg.cosmo_ratio,
-        seed=seed,
+    return optim.MultiOptimizer(
+        optimizers=[muon_opt, adamw_opt],
+        filters=[is_muon_param],
     )
-    return iter(loader)
 
 
-def evaluate_val(model: HybridLoopedDiffusionLM, val_batches: list, num_loops: int = 4) -> float:
-    total_val = 0.0
-    blk = model.block_size
-    for vx in val_batches:
-        B, L = vx.shape
-        pattern = mx.concatenate([
-            mx.zeros((1, 1, blk // 2), dtype=mx.bool_),
-            mx.ones((1, 1, blk - blk // 2), dtype=mx.bool_),
-        ], axis=-1)
-        mask = mx.broadcast_to(pattern, (B, L // blk, blk)).reshape(B, L)
-        noisy_vx = mx.where(mask, model.mask_token_id, vx)
-
-        logits, _ = model(vx, noisy_vx, num_loops=num_loops)
-        per_tok_ce = nn.losses.cross_entropy(logits, vx, reduction="none").astype(mx.float32)
-        mask_f = mask.astype(mx.float32)
-        loss = mx.sum(per_tok_ce * mask_f) / mx.maximum(mx.sum(mask_f), 1.0)
-        mx.eval(loss)
-        total_val += loss.item()
-    return total_val / len(val_batches)
+def get_lr_scale(step: int, cfg: TrainConfig) -> float:
+    if step < cfg.warmup_steps:
+        return max(0.05, (step + 1) / max(1, cfg.warmup_steps))
+    progress = min(1.0, (step - cfg.warmup_steps) / max(1, cfg.max_steps - cfg.warmup_steps))
+    min_ratio = cfg.min_muon_lr / cfg.muon_lr
+    return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * progress))
 
 
-def generate_sample(
+def create_token_stream(tokenizer, cfg: TrainConfig, epoch_seed: int) -> Iterator[List[int]]:
+    """FineWeb-Edu (75%) + Cosmopedia (25%) のストリーミング・トークンチャンク生成器"""
+    rng = random.Random(epoch_seed)
+    edu_ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
+    edu_ds = edu_ds.shuffle(seed=epoch_seed, buffer_size=4096)
+
+    try:
+        cosmo_ds = load_dataset("HuggingFaceTB/cosmopedia", name="stories", split="train", streaming=True)
+    except Exception:
+        cosmo_ds = load_dataset("HuggingFaceTB/cosmopedia-100k", split="train", streaming=True)
+    cosmo_ds = cosmo_ds.shuffle(seed=epoch_seed + 1, buffer_size=4096)
+
+    edu_iter = iter(edu_ds)
+    cosmo_iter = iter(cosmo_ds)
+    eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 2
+    buf: List[int] = []
+
+    while True:
+        use_edu = rng.random() < cfg.edu_ratio
+        try:
+            row = next(edu_iter if use_edu else cosmo_iter)
+        except StopIteration:
+            if use_edu:
+                edu_iter = iter(edu_ds)
+                row = next(edu_iter)
+            else:
+                cosmo_iter = iter(cosmo_ds)
+                row = next(cosmo_iter)
+
+        text = row.get("text", "")
+        if not text:
+            continue
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        ids.append(eos_id)
+        buf.extend(ids)
+
+        while len(buf) >= cfg.seq_len:
+            yield buf[: cfg.seq_len]
+            buf = buf[cfg.seq_len :]
+
+
+def make_diffusion_batch(clean_ids: mx.array, mask_token_id: int):
+    """ブロック拡散のランダムマスクノイズと重み 1/t を生成"""
+    B, _ = clean_ids.shape
+    t = mx.random.uniform(0.15, 0.95, shape=(B, 1), dtype=mx.float32)
+    mask_bool = mx.random.uniform(0.0, 1.0, shape=clean_ids.shape) < t
+    # 各行で最低1トークンはマスクされるように保証
+    first_col = mx.zeros_like(mask_bool).at[:, 0].add(True)
+    mask_bool = mx.where(mx.sum(mask_bool.astype(mx.int32), axis=-1, keepdims=True) == 0, first_col, mask_bool)
+    noisy_ids = mx.where(mask_bool, mask_token_id, clean_ids)
+    inv_t = 1.0 / t[:, 0]
+    return noisy_ids, mask_bool, inv_t
+
+
+def evaluate_and_sample(
     model: HybridLoopedDiffusionLM,
     tokenizer,
-    prompt: str = "In science and mathematics, the fundamental principle behind",
-    num_blocks: int = 3,
-    denoise_steps: int = 4,
-    loops_per_step: int = 2,
-) -> str:
-    ids = tokenizer.encode(prompt, add_special_tokens=False)
-    blk = model.block_size
-    rem = len(ids) % blk
-    if rem != 0:
-        ids = [model.mask_token_id] * (blk - rem) + ids
+    val_batches: List[mx.array],
+    model_cfg: ModelConfig,
+    train_cfg: TrainConfig,
+    step: int,
+    seen_tokens: int,
+    last_imb: float,
+):
+    model.eval()
+    val_losses = []
+    for clean_ids in val_batches:
+        noisy_ids, mask_bool, _ = make_diffusion_batch(clean_ids, model_cfg.mask_token_id)
+        logits, _ = model(clean_ids, noisy_ids, num_loops=model_cfg.default_loops)
+        ce = nn.losses.cross_entropy(logits.astype(mx.float32), clean_ids, reduction="none")
+        mask_f = mask_bool.astype(mx.float32)
+        loss_val = mx.sum(ce * mask_f) / mx.maximum(mx.sum(mask_f), 1.0)
+        mx.eval(loss_val)
+        val_losses.append(float(loss_val.item()))
 
-    prompt_tensor = mx.array([ids], dtype=mx.int32)
+    avg_val_loss = sum(val_losses) / max(1, len(val_losses))
+    print(f"\n[Step {step}] Val Loss: {avg_val_loss:.3f} | Imbalance: {last_imb:.2f}x | Seen: {seen_tokens / 1e9:.3f}B")
+
+    # 固定プロンプトで成長具合をサンプリング
+    prompt_text = "In science and mathematics, the fundamental principle behind"
+    bos_id = tokenizer.bos_token_id if tokenizer.bos_token_id is not None else 1
+    p_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
+    pad_len = (model_cfg.block_size - (len(p_ids) % model_cfg.block_size)) % model_cfg.block_size
+    p_ids = [bos_id] * pad_len + p_ids
+
     out_ids = model.generate_diffusion(
-        prompt_tensor,
-        num_blocks_to_gen=num_blocks,
-        denoise_steps=denoise_steps,
-        loops_per_step=loops_per_step,
-        temperature=0.8,
+        mx.array([p_ids], dtype=mx.int32),
+        num_blocks_to_gen=3,
+        denoise_steps=8,
+        loops_per_step=3,
+        temperature=0.7,
+        halt_threshold=0.6,
     )
     mx.eval(out_ids)
-    clean_out = [t for t in out_ids[0].tolist() if t != model.mask_token_id]
-    return tokenizer.decode(clean_out)
+    sample_text = tokenizer.decode(out_ids[0, pad_len:].tolist(), skip_special_tokens=True)
+    print(f"[Diffusion Sample] {repr(sample_text)}\n")
+    model.train()
 
 
-def train():
-    # macOS のUI・カーソル操作用メモリ(35%)を死守するための上限ロック
-    try:
-        info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
-        total_mem = info.get("memory_size", 0)
-        if total_mem > 0 and hasattr(mx, "set_memory_limit"):
-            mx.set_memory_limit(int(total_mem * 0.65))
-    except Exception:
-        pass
+def save_checkpoint(
+    model: HybridLoopedDiffusionLM,
+    save_dir: Path,
+    step: int,
+    epoch: int,
+    seen_tokens: int,
+):
+    save_dir.mkdir(parents=True, exist_ok=True)
+    weights = dict(tree_flatten(model.parameters()))
+    mx.save_safetensors(str(save_dir / "latest.safetensors"), weights)
+    if step % 2000 == 0:
+        mx.save_safetensors(str(save_dir / f"step_{step}.safetensors"), weights)
 
-    if hasattr(mx, "set_cache_limit"):
-        mx.set_cache_limit(512 * 1024 * 1024)
+    meta = {"step": step, "epoch": epoch, "seen_tokens": seen_tokens}
+    (save_dir / "latest_state.json").write_text(json.dumps(meta, indent=2))
 
-    m_cfg = ModelConfig()
-    t_cfg = TrainConfig()
-    save_dir = t_cfg.save_dir
-    os.makedirs(save_dir, exist_ok=True)
 
-    model = HybridLoopedDiffusionLM(m_cfg)
+def main():
+    model_cfg = ModelConfig()
+    train_cfg = TrainConfig()
+    mx.random.seed(train_cfg.seed)
+    random.seed(train_cfg.seed)
+
+    tokenizer = AutoTokenizer.from_pretrained(train_cfg.tokenizer_name)
+    model = HybridLoopedDiffusionLM(model_cfg)
     model.set_dtype(mx.bfloat16)
     for layer in model.core_layers:
         layer.moe.expert_bias = layer.moe.expert_bias.astype(mx.float32)
     mx.eval(model.parameters())
 
-    optimizer = build_optimizer(t_cfg)
+    total_params = sum(v.size for _, v in tree_flatten(model.parameters()))
+    print(f"[Sparse MoE + Block Diffusion] Target: {train_cfg.max_steps} steps (~2.01B tokens) | Params: {total_params / 1e6:.2f}M")
+
+    optimizer = build_optimizer(model, train_cfg)
+    save_dir = Path(train_cfg.save_dir)
 
     start_step = 0
-    current_epoch = 1
-    if t_cfg.resume:
-        start_step, current_epoch = load_checkpoint(save_dir, "latest", model, optimizer)
-        mx.eval(model.parameters(), optimizer.state)
-        if start_step > 0:
-            print(f"Resumed Diffusion checkpoint! Starting at Step {start_step} (Epoch {current_epoch})")
+    start_epoch = 0
+    seen_tokens = 0
+    if train_cfg.resume and (save_dir / "latest.safetensors").exists():
+        model.load_weights(str(save_dir / "latest.safetensors"), strict=False)
+        for layer in model.core_layers:
+            layer.moe.expert_bias = layer.moe.expert_bias.astype(mx.float32)
+        mx.eval(model.parameters())
+        state_file = save_dir / "latest_state.json"
+        if state_file.exists():
+            meta = json.loads(state_file.read_text())
+            start_step = meta.get("step", 0)
+            start_epoch = meta.get("epoch", 0)
+            seen_tokens = meta.get("seen_tokens", 0)
+        print(f"Resumed from step {start_step} (seen={seen_tokens / 1e9:.3f}B)")
 
-    tokenizer = get_tokenizer(t_cfg.tokenizer_name)
+    # 固定検証データ（8バッチ）を作成
+    val_stream = create_token_stream(tokenizer, train_cfg, epoch_seed=9999)
+    val_batches = []
+    for _ in range(8):
+        seqs = [next(val_stream) for _ in range(train_cfg.batch_size)]
+        val_batches.append(mx.array(seqs, dtype=mx.int32))
 
-    # ストリームの2重オープンを避けるため、1本のストリームから先頭4バッチを検証用に確保
-    data_iter = make_loader(tokenizer, t_cfg, seed=t_cfg.seed + current_epoch - 1)
-    print("Preparing validation batches from stream...")
-    val_batches = [next(data_iter) for _ in range(4)]
+    def loss_fn(model, clean_ids, noisy_ids, mask_bool, inv_t, loops):
+        return model.compute_loss_with_halt(clean_ids, noisy_ids, mask_bool, inv_t, num_loops=loops)
 
-    loss_and_grad_fn = nn.value_and_grad(model, compute_loss)
+    loss_and_grad_fn = nn.value_and_grad(model, loss_fn)
 
-    tokens_per_step = t_cfg.batch_size * t_cfg.seq_len * t_cfg.grad_accum_steps
-    print(
-        f"[Sparse MoE + Block Diffusion] Target: {t_cfg.max_steps} steps "
-        f"(~{(t_cfg.max_steps * tokens_per_step) / 1e9:.2f}B tokens) | Block Size: {model.block_size}"
-    )
+    step = start_step
+    last_imb = 1.0
+    tokens_per_step = train_cfg.batch_size * train_cfg.grad_accum_steps * train_cfg.seq_len
 
-    model.train()
-    pbar = tqdm(
-        range(start_step, t_cfg.max_steps),
-        initial=start_step,
-        total=t_cfg.max_steps,
-        desc=f"Ep {current_epoch}/{t_cfg.num_epochs}",
-        dynamic_ncols=True,
-    )
+    for epoch in range(start_epoch, train_cfg.num_epochs):
+        if step >= train_cfg.max_steps:
+            break
 
-    for step in pbar:
-        step_t0 = time.time()
-        lr = get_lr(step, t_cfg.warmup_steps, t_cfg.max_steps, t_cfg.muon_lr, t_cfg.min_muon_lr)
-        optimizer.learning_rate = lr
-
-        num_loops = random.randint(t_cfg.min_train_loops, t_cfg.max_train_loops)
-
-        accum_grads = None
-        accum_counts = [mx.zeros((m_cfg.num_routed_experts,), dtype=mx.float32) for _ in model.core_layers]
-        total_ce = 0.0
-
-        for _ in range(t_cfg.grad_accum_steps):
-            try:
-                x = next(data_iter)
-            except StopIteration:
-                save_checkpoint(save_dir, f"epoch_{current_epoch}", model, optimizer, step, current_epoch)
-                save_checkpoint(save_dir, "latest", model, optimizer, step, current_epoch)
-                tqdm.write(f"Completed Epoch {current_epoch} at step {step}!")
-
-                current_epoch += 1
-                if current_epoch > t_cfg.num_epochs:
-                    tqdm.write(f"Reached target num_epochs ({t_cfg.num_epochs}). Stopping training.")
-                    return
-
-                pbar.set_description(f"Ep {current_epoch}/{t_cfg.num_epochs}")
-                data_iter = make_loader(tokenizer, t_cfg, seed=t_cfg.seed + current_epoch - 1)
-                x = next(data_iter)
-
-            (ce_loss, layer_counts), grads = loss_and_grad_fn(model, x, num_loops)
-
-            scaled_grads = tree_map(lambda g: g / t_cfg.grad_accum_steps, grads)
-            if accum_grads is None:
-                accum_grads = scaled_grads
-            else:
-                accum_grads = tree_map(lambda a, b: a + b, accum_grads, scaled_grads)
-
-            accum_counts = [ac + lc for ac, lc in zip(accum_counts, layer_counts)]
-            mx.eval(accum_grads, ce_loss, *accum_counts)
-
-            total_ce += ce_loss.item() / t_cfg.grad_accum_steps
-
-        # 1. 重み更新
-        accum_grads, _ = optim.clip_grad_norm(accum_grads, max_norm=t_cfg.max_grad_norm)
-        optimizer.update(model, accum_grads)
-
-        # 2. DeepSeek-V3 動的バイアス更新（Loss-Free Balancing）
-        model.update_moe_biases(accum_counts, t_cfg.bias_update_rate)
-        mx.eval(model.parameters(), optimizer.state)
-
-        imbalance = max(
-            (mx.max(c) / mx.maximum(mx.mean(c), 1e-5)).item() for c in accum_counts
+        train_stream = create_token_stream(tokenizer, train_cfg, epoch_seed=train_cfg.seed + epoch)
+        pbar = tqdm(
+            range(step, train_cfg.max_steps),
+            initial=step,
+            total=train_cfg.max_steps,
+            desc=f"Ep {epoch + 1}/{train_cfg.num_epochs}",
         )
 
-        dt = max(time.time() - step_t0, 1e-5)
-        tok_per_sec = tokens_per_step / dt
-        peak_gb = mx.get_peak_memory() / (1024 ** 3)
-        seen_b = ((step + 1) * tokens_per_step) / 1e9
+        for _ in pbar:
+            if step >= train_cfg.max_steps:
+                break
 
-        pbar.set_postfix({
-            "loss": f"{total_ce:.3f}",
-            "imb": f"{imbalance:.2f}x",
-            "loop": num_loops,
-            "seen": f"{seen_b:.3f}B",
-            "tok/s": f"{tok_per_sec:.0f}",
-            "mem": f"{peak_gb:.1f}G",
-        })
+            t0 = time.perf_counter()
+            lr_scale = get_lr_scale(step, train_cfg)
+            optimizer.optimizers[0].learning_rate = train_cfg.muon_lr * lr_scale
+            optimizer.optimizers[1].learning_rate = train_cfg.adamw_lr * lr_scale
 
-        if (step + 1) % t_cfg.save_every == 0:
-            model.eval()
-            val_loss = evaluate_val(model, val_batches, num_loops=m_cfg.default_loops)
-            sample_text = generate_sample(model, tokenizer, num_blocks=3, denoise_steps=4, loops_per_step=2)
-            model.train()
-            if hasattr(mx, "clear_cache"):
+            loops = random.randint(train_cfg.min_train_loops, train_cfg.max_train_loops)
+            accum_grads = None
+            accum_counts = [
+                mx.zeros((model_cfg.max_loops, model_cfg.num_routed_experts), dtype=mx.float32)
+                for _ in model.core_layers
+            ]
+            step_loss = 0.0
+
+            for _ in range(train_cfg.grad_accum_steps):
+                seqs = [next(train_stream) for _ in range(train_cfg.batch_size)]
+                clean_ids = mx.array(seqs, dtype=mx.int32)
+                noisy_ids, mask_bool, inv_t = make_diffusion_batch(clean_ids, model_cfg.mask_token_id)
+
+                (loss, layer_counts), grads = loss_and_grad_fn(
+                    model, clean_ids, noisy_ids, mask_bool, inv_t, loops
+                )
+                step_loss += float(loss.item()) / train_cfg.grad_accum_steps
+
+                if accum_grads is None:
+                    accum_grads = grads
+                else:
+                    accum_grads = tree_map(lambda a, b: a + b, accum_grads, grads)
+
+                for idx in range(len(accum_counts)):
+                    accum_counts[idx] = accum_counts[idx] + layer_counts[idx]
+
+                mx.eval(accum_grads, accum_counts)
+
+            accum_grads = tree_map(lambda g: g / train_cfg.grad_accum_steps, accum_grads)
+            accum_grads, _ = optim.clip_grad_norm(accum_grads, train_cfg.max_grad_norm)
+            optimizer.update(model, accum_grads)
+            model.update_moe_biases(accum_counts, train_cfg.bias_update_rate)
+            mx.eval(model.parameters(), optimizer.state)
+
+            # ループ別カウントの合計から全層の平均 Imbalance を算出
+            imbs = []
+            for counts in accum_counts:
+                active_counts = mx.sum(counts[: train_cfg.max_train_loops], axis=0)
+                imb_val = float((mx.max(active_counts) / mx.maximum(mx.mean(active_counts), 1e-5)).item())
+                imbs.append(imb_val)
+            last_imb = sum(imbs) / len(imbs)
+
+            step += 1
+            seen_tokens += tokens_per_step
+            dt = max(time.perf_counter() - t0, 1e-6)
+            tok_per_sec = int(tokens_per_step / dt)
+            mem_gb = mx.get_active_memory() / 1e9
+
+            if step % train_cfg.log_every == 0 or step == 1:
+                pbar.set_postfix(
+                    loss=f"{step_loss:.3f}",
+                    imb=f"{last_imb:.2f}x",
+                    loop=loops,
+                    seen=f"{seen_tokens / 1e9:.3f}B",
+                    **{"tok/s": tok_per_sec, "mem": f"{mem_gb:.1f}G"},
+                )
+
+            if step % train_cfg.save_every == 0:
+                save_checkpoint(model, save_dir, step, epoch, seen_tokens)
+                evaluate_and_sample(
+                    model, tokenizer, val_batches, model_cfg, train_cfg, step, seen_tokens, last_imb
+                )
                 mx.clear_cache()
-
-            save_checkpoint(save_dir, "latest", model, optimizer, step, current_epoch)
-            if (step + 1) % (t_cfg.save_every * 10) == 0:
-                save_checkpoint(save_dir, f"step_{step+1}", model, optimizer, step, current_epoch)
-
-            tqdm.write(f"\n[Step {step+1}] Val Loss: {val_loss:.3f} | Imbalance: {imbalance:.2f}x | Seen: {seen_b:.3f}B")
-            tqdm.write(f"[Diffusion Sample] {sample_text!r}\n")
-
-    save_checkpoint(save_dir, "final", model, optimizer, t_cfg.max_steps - 1, current_epoch)
-    print("Training finished!")
 
 
 if __name__ == "__main__":
-    train()
+    main()
