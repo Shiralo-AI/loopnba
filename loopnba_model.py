@@ -210,8 +210,8 @@ class MoELayer(nn.Module):
         flat_weights = top_w.reshape(-1)              # (M,)
 
         is_expert = mx.equal(mx.arange(E)[:, None], flat_expert_idx[None, :])  # (E, M)
-        order = mx.argsort(-is_expert.astype(mx.int32), axis=-1)[:, :capacity]  # (E, C)
-        valid_mask = mx.take_along_axis(is_expert, order, axis=-1)              # (E, C)
+        order = mx.argpartition(-is_expert.astype(mx.int32), kth=capacity - 1, axis=-1)[:, :capacity]  # (E, C)
+        valid_mask = mx.take_along_axis(is_expert, order, axis=-1)              # (E, C)           
 
         selected_tokens = flat_token_idx[order]  # (E, C)
         selected_w = mx.take_along_axis(mx.broadcast_to(flat_weights[None, :], (E, M)), order, axis=-1)

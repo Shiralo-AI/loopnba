@@ -39,13 +39,13 @@ class TrainConfig:
     seq_len: int = 512
     seed: int = 42
 
-    # バッチ設定（実効バッチ = 4 * 28 = 112 / 57,344 tok/step）
-    batch_size: int = 4
-    grad_accum_steps: int = 28
+    # バッチ設定（実効バッチ = 8 * 14 = 112 / 57,344 tok/step）
+    batch_size: int = 8
+    grad_accum_steps: int = 14
 
-    # ループ回数サンプリング（学習時は軽めに回し、推論時に深く回す）
-    min_train_loops: int = 2
-    max_train_loops: int = 4
+    # ループ回数サンプリング（学習時は1〜3回で高速化し、推論時に深く回す）
+    min_train_loops: int = 1
+    max_train_loops: int = 3
 
     # Optimizer (Muon) & Loss-Free MoE バイアス更新率
     muon_lr: float = 4e-3
