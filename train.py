@@ -1,4 +1,6 @@
 import os
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
 import json
 import time
 import math
@@ -149,8 +151,17 @@ def generate_sample(
 
 
 def train():
+    # macOS のUI・カーソル操作用メモリ(35%)を死守するための上限ロック
+    try:
+        info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+        total_mem = info.get("memory_size", 0)
+        if total_mem > 0 and hasattr(mx, "set_memory_limit"):
+            mx.set_memory_limit(int(total_mem * 0.65))
+    except Exception:
+        pass
+
     if hasattr(mx, "set_cache_limit"):
-        mx.set_cache_limit(1024 * 1024 * 1024)
+        mx.set_cache_limit(512 * 1024 * 1024)
 
     m_cfg = ModelConfig()
     t_cfg = TrainConfig()
@@ -175,12 +186,11 @@ def train():
 
     tokenizer = get_tokenizer(t_cfg.tokenizer_name)
 
-    print("Preparing validation batches (seed=9999)...")
-    val_iter = make_loader(tokenizer, t_cfg, seed=9999)
-    val_batches = [next(val_iter) for _ in range(4)]
-    del val_iter
-
+    # ストリームの2重オープンを避けるため、1本のストリームから先頭4バッチを検証用に確保
     data_iter = make_loader(tokenizer, t_cfg, seed=t_cfg.seed + current_epoch - 1)
+    print("Preparing validation batches from stream...")
+    val_batches = [next(data_iter) for _ in range(4)]
+
     loss_and_grad_fn = nn.value_and_grad(model, compute_loss)
 
     tokens_per_step = t_cfg.batch_size * t_cfg.seq_len * t_cfg.grad_accum_steps

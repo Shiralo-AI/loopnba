@@ -25,7 +25,7 @@ class HybridStreamLoader:
         edu_ratio: float = 0.75,
         cosmo_ratio: float = 0.25,
         seed: int = 42,
-        shuffle_buffer: int = 256,
+        shuffle_buffer: int = 32,
     ):
         self.tokenizer = tokenizer
         self.batch_size = batch_size
@@ -44,32 +44,40 @@ class HybridStreamLoader:
         return text
 
     def _build_streams(self):
-        edu_ds = load_dataset(
-            "HuggingFaceTB/smollm-corpus",
-            "fineweb-edu-dedup",
-            split="train",
-            streaming=True,
-        ).shuffle(seed=self.seed, buffer_size=self.shuffle_buffer)
+        edu_iter = None
+        cosmo_iter = None
 
-        cosmo_ds = load_dataset(
-            "HuggingFaceTB/smollm-corpus",
-            "cosmopedia-v2",
-            split="train",
-            streaming=True,
-        ).shuffle(seed=self.seed + 10000, buffer_size=self.shuffle_buffer)
+        if self.edu_ratio > 0:
+            edu_ds = load_dataset(
+                "HuggingFaceTB/smollm-corpus",
+                "fineweb-edu-dedup",
+                split="train",
+                streaming=True,
+            ).shuffle(seed=self.seed, buffer_size=self.shuffle_buffer)
+            edu_iter = iter(edu_ds)
 
-        return iter(edu_ds), iter(cosmo_ds)
+        if self.cosmo_ratio > 0:
+            cosmo_ds = load_dataset(
+                "HuggingFaceTB/smollm-corpus",
+                "cosmopedia-v2",
+                split="train",
+                streaming=True,
+            ).shuffle(seed=self.seed + 10000, buffer_size=self.shuffle_buffer)
+            cosmo_iter = iter(cosmo_ds)
+
+        return edu_iter, cosmo_iter
 
     def __iter__(self) -> Iterator[mx.array]:
         rng = random.Random(self.seed)
         edu_iter, cosmo_iter = self._build_streams()
-        threshold = self.edu_ratio / (self.edu_ratio + self.cosmo_ratio)
+        total_ratio = max(self.edu_ratio + self.cosmo_ratio, 1e-8)
+        threshold = self.edu_ratio / total_ratio
 
         buf = []
         batch_x = []
 
         while True:
-            use_edu = rng.random() < threshold
+            use_edu = (cosmo_iter is None) or (edu_iter is not None and rng.random() < threshold)
             try:
                 if use_edu:
                     row = next(edu_iter)
