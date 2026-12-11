@@ -5,24 +5,21 @@ from dataclasses import dataclass
 class ModelConfig:
     vocab_size: int = 32768  # 64 × 512 (2^15)
     dim: int = 512
-    block_size: int = 16
-    mask_token_id: int = 0
-    # Mamba-2 (入口2層・出口1層 = 計3層)
-    mamba_layers_in: int = 2
-    mamba_layers_out: int = 1
+    # Pure Mamba-2 + MoE Looped Core（Attentionゼロ・KVキャッシュ0バイト）
     mamba_expand: int = 2
     mamba_head_dim: int = 64
     mamba_d_state: int = 64
     mamba_n_groups: int = 4
     mamba_d_conv: int = 4
     mamba_chunk_size: int = 64
-    # Looping Core (中央4層)
+    # Looping Core（4層の Mamba-2 + MoE を反復）
     core_layers: int = 4
     max_loops: int = 8
     default_loops: int = 3
-    n_heads: int = 8
-    n_kv_heads: int = 2
-    # MoE (Loss-Free Balancing / 総パラメータ 約103M)
+    # Multi-Token Diffusion Draft（同時に未来4トークンを下書き＆ループ推敲）
+    draft_horizon: int = 4
+    draft_top_k: int = 32
+    # MoE (Loss-Free Balancing / 総パラメータ 約106M)
     moe_hidden_dim: int = 768
     num_shared_experts: int = 1
     num_routed_experts: int = 12
@@ -42,9 +39,9 @@ class TrainConfig:
     seq_len: int = 512
     seed: int = 42
 
-    # バッチ設定（実効バッチ = 8 * 14 = 112 / 57,344 tok/step）
-    batch_size: int = 8
-    grad_accum_steps: int = 14
+    # バッチ設定（実効バッチ = 4 * 28 = 112 / 57,344 tok/step・メモリ省エネ設計）
+    batch_size: int = 4
+    grad_accum_steps: int = 28
 
     # ループ回数サンプリング（学習時は1〜3回で高速化し、推論時に深く回す）
     min_train_loops: int = 1

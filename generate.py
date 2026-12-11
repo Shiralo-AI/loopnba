@@ -1,4 +1,5 @@
 import argparse
+import time
 from pathlib import Path
 import mlx.core as mx
 from transformers import AutoTokenizer
@@ -46,48 +47,39 @@ def generate_text(
     model: HybridLoopedDiffusionLM,
     tokenizer,
     prompt: str,
-    num_blocks: int = 6,
-    denoise_steps: int = 8,
+    max_new_tokens: int = 96,
     loops_per_step: int = 4,
     temperature: float = 0.7,
     halt_threshold: float = 0.6,
-) -> str:
-    blk = model.block_size
-    tokens = tokenizer.encode(prompt, add_special_tokens=False)
-
-    bos_id = tokenizer.bos_token_id if tokenizer.bos_token_id is not None else 1
-    if len(tokens) == 0:
-        tokens = [bos_id] * blk
-        pad_len = blk
-    else:
-        pad_len = (blk - (len(tokens) % blk)) % blk
-        if pad_len > 0:
-            tokens = [bos_id] * pad_len + tokens
-
+    accept_threshold: float = 0.55,
+) -> tuple[str, int, float]:
+    tokens = tokenizer.encode(prompt, add_special_tokens=True)
     prompt_ids = mx.array([tokens], dtype=mx.int32)
 
+    t0 = time.perf_counter()
     out_ids = model.generate_diffusion(
         prompt_ids=prompt_ids,
-        num_blocks_to_gen=num_blocks,
-        denoise_steps=denoise_steps,
+        max_new_tokens=max_new_tokens,
         loops_per_step=loops_per_step,
         temperature=temperature,
         halt_threshold=halt_threshold,
+        accept_threshold=accept_threshold,
     )
     mx.eval(out_ids)
-
-    valid_ids = out_ids[0, pad_len:].tolist()
-    return tokenizer.decode(valid_ids, skip_special_tokens=True)
+    dt = max(time.perf_counter() - t0, 1e-6)
+    n_gen = out_ids.shape[1] - len(tokens)
+    text = tokenizer.decode(out_ids[0].tolist(), skip_special_tokens=True)
+    return text, n_gen, n_gen / dt
 
 
 def main():
-    parser = argparse.ArgumentParser(description="HybridLoopedDiffusionLM 推論・テストスクリプト")
+    parser = argparse.ArgumentParser(description="Looped Mamba-2 MoE + Multi-Token Draft 推論スクリプト")
     parser.add_argument("--ckpt", type=str, default=None, help="読み込む重みファイルパス（未指定なら最新を自動選択）")
     parser.add_argument("--prompt", type=str, default=None, help="生成プロンプト（未指定なら対話モードで起動）")
-    parser.add_argument("--blocks", type=int, default=6, help="生成するブロック数（1ブロック=16トークン、6なら96トークン）")
-    parser.add_argument("--steps", type=int, default=8, help="1ブロックあたりのデノイズ反復回数")
+    parser.add_argument("--tokens", type=int, default=96, help="生成する最大トークン数")
     parser.add_argument("--loops", type=int, default=4, help="最大コア反復回数（1〜8）")
     parser.add_argument("--halt", type=float, default=0.6, help="動的Halt閾値 (0.3=爆速, 0.6=標準, 1.0=最大ループ強制)")
+    parser.add_argument("--accept", type=float, default=0.55, help="並列ドラフト確定閾値 (0.0=常に4トークン同時確定, 0.55=適応的並列, 1.0=1トークンずつ)")
     parser.add_argument("--temp", type=float, default=0.7, help="サンプリング温度")
     args = parser.parse_args()
 
@@ -100,20 +92,20 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(train_cfg.tokenizer_name)
     model = load_model(ckpt_path, model_cfg)
     print(
-        f"Ready! (block_size={model_cfg.block_size}, loops={args.loops}, "
-        f"halt={args.halt}, denoise_steps={args.steps}, temp={args.temp})\n"
+        f"Ready! (Pure SSM / KV Cache=0B | loops={args.loops}, halt={args.halt}, "
+        f"accept={args.accept}, temp={args.temp})\n"
     )
 
     if args.prompt is not None:
-        result = generate_text(
+        result, n_gen, tps = generate_text(
             model, tokenizer, args.prompt,
-            num_blocks=args.blocks,
-            denoise_steps=args.steps,
+            max_new_tokens=args.tokens,
             loops_per_step=args.loops,
             temperature=args.temp,
             halt_threshold=args.halt,
+            accept_threshold=args.accept,
         )
-        print("=== Generated ===")
+        print(f"=== Generated ({n_gen} tokens, {tps:.1f} tok/s) ===")
         print(result)
         return
 
@@ -126,15 +118,15 @@ def main():
             if prompt.lower() in ("exit", "quit"):
                 break
 
-            result = generate_text(
+            result, n_gen, tps = generate_text(
                 model, tokenizer, prompt,
-                num_blocks=args.blocks,
-                denoise_steps=args.steps,
+                max_new_tokens=args.tokens,
                 loops_per_step=args.loops,
                 temperature=args.temp,
                 halt_threshold=args.halt,
+                accept_threshold=args.accept,
             )
-            print("\n--- Output ---")
+            print(f"\n--- Output ({n_gen} tokens, {tps:.1f} tok/s) ---")
             print(result)
         except KeyboardInterrupt:
             print("\n終了します。")

@@ -1,5 +1,5 @@
 import math
-from typing import Tuple, Optional
+from typing import Tuple, Optional, List
 import mlx.core as mx
 import mlx.nn as nn
 
@@ -28,7 +28,7 @@ class Mamba2Block(nn.Module):
             kernel_size=self.d_conv, groups=self.conv_dim, bias=True
         )
 
-        # 公式 Mamba-2 準拠の時間減衰初期化（16トークン先まで文脈を確実に保持）
+        # 公式 Mamba-2 準拠の時間減衰初期化（長期・短期の記憶ヘッドをバランスよく配置）
         self.A_log = mx.log(mx.random.uniform(1.0, 4.0, shape=(self.n_heads,)))
         self.D = mx.ones((self.n_heads,))
         dt_init = mx.exp(mx.random.uniform(math.log(0.001), math.log(0.1), shape=(self.n_heads,)))
@@ -114,36 +114,6 @@ class Mamba2Block(nn.Module):
         Y = (Y.astype(x.dtype) + x_ssm[:, :L] * self.D.astype(x.dtype)[None, None, :, None]).reshape(B, L, self.d_inner)
         out = residual + self.out_proj(self.out_norm(Y * nn.silu(z)))
         return out, (ssm_state, next_conv_state)
-
-
-class GQAttention(nn.Module):
-    """ブロック内双方向 RoPE付き Grouped Query Attention"""
-    def __init__(self, cfg: ModelConfig):
-        super().__init__()
-        self.n_heads = cfg.n_heads
-        self.n_kv_heads = cfg.n_kv_heads
-        self.head_dim = cfg.dim // cfg.n_heads
-        self.repeats = self.n_heads // self.n_kv_heads
-        self.scale = self.head_dim ** -0.5
-
-        self.wq = nn.Linear(cfg.dim, self.n_heads * self.head_dim, bias=False)
-        self.wk = nn.Linear(cfg.dim, self.n_kv_heads * self.head_dim, bias=False)
-        self.wv = nn.Linear(cfg.dim, self.n_kv_heads * self.head_dim, bias=False)
-        self.wo = nn.Linear(self.n_heads * self.head_dim, cfg.dim, bias=False)
-        self.rope = nn.RoPE(self.head_dim)
-
-    def __call__(self, x: mx.array, mask: Optional[mx.array] = None) -> mx.array:
-        B, L, _ = x.shape
-        q = self.rope(self.wq(x).reshape(B, L, self.n_heads, self.head_dim).transpose(0, 2, 1, 3))
-        k = self.rope(self.wk(x).reshape(B, L, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3))
-        v = self.wv(x).reshape(B, L, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
-
-        if self.repeats > 1:
-            k = mx.repeat(k, self.repeats, axis=1)
-            v = mx.repeat(v, self.repeats, axis=1)
-
-        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
-        return self.wo(out.transpose(0, 2, 1, 3).reshape(B, L, -1))
 
 
 class SwiGLU(nn.Module):
@@ -245,12 +215,11 @@ class MoELayer(nn.Module):
         self.expert_bias = mx.clip(new_bias, -0.30, 0.30)
 
 
-class LoopedCoreBlock(nn.Module):
-    """ブロック内を双方向デノイズするループコア（GQA + ループ対応 MoE）"""
+class LoopedMambaMoEBlock(nn.Module):
+    """Attentionゼロの純粋 SSM (Mamba-2) + ループ対応 MoE コアブロック"""
     def __init__(self, cfg: ModelConfig):
         super().__init__()
-        self.norm1 = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps)
-        self.attn = GQAttention(cfg)
+        self.mamba = Mamba2Block(cfg)
         self.norm2 = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps)
         self.moe = MoELayer(cfg)
 
@@ -259,177 +228,146 @@ class LoopedCoreBlock(nn.Module):
         x: mx.array,
         step_idx: int,
         step_emb: mx.array,
-        mask: Optional[mx.array] = None,
-    ) -> Tuple[mx.array, mx.array]:
-        x = x + self.attn(self.norm1(x + step_emb), mask=mask)
+        state: Optional[Tuple[mx.array, mx.array]] = None,
+    ) -> Tuple[mx.array, mx.array, Tuple[mx.array, mx.array]]:
+        x, next_state = self.mamba(x + step_emb.astype(x.dtype), state=state)
         moe_out, expert_counts = self.moe(self.norm2(x), step_idx=step_idx, step_emb=step_emb)
-        return x + moe_out, expert_counts
+        return x + moe_out, expert_counts, next_state
 
 
 class HybridLoopedDiffusionLM(nn.Module):
     """
-    Mamba-2 + Looped MoE Transformer（ユーザー調整可能 Halt 付き Block Diffusion）
+    Attention ゼロ・KVキャッシュ 0バイトの純粋 Looped Mamba-2 MoE
+    ＋ Multi-Token Diffusion Draft 推敲モデル（ユーザー調整可能 Halt 付き）
     """
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.cfg = cfg
-        self.block_size = getattr(cfg, "block_size", 16)
-        self.mask_token_id = getattr(cfg, "mask_token_id", 0)
+        self.draft_horizon = getattr(cfg, "draft_horizon", 4)
+        self.draft_top_k = getattr(cfg, "draft_top_k", 32)
 
         self.embed = nn.Embedding(cfg.vocab_size, cfg.dim)
-        self.bos_ctx = mx.zeros((1, self.block_size, cfg.dim))
+        self.stem_mamba = Mamba2Block(cfg)
 
-        self.context_mamba = [Mamba2Block(cfg) for _ in range(cfg.mamba_layers_in + cfg.mamba_layers_out)]
-        self.ctx_proj = nn.Linear(cfg.dim, cfg.dim, bias=False)
-
-        self.core_layers = [LoopedCoreBlock(cfg) for _ in range(cfg.core_layers)]
+        self.core_layers = [LoopedMambaMoEBlock(cfg) for _ in range(cfg.core_layers)]
         self.step_emb = nn.Embedding(cfg.max_loops, cfg.dim)
 
         self.norm_out = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps)
         self.lm_head = nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
 
-        # 動的打ち切り（Halt）判定ヘッド（初期バイアスを負にして学習初期の早すぎる停止を防ぐ）
+        # 未来 H トークン（t+1 .. t+H）を並列予測するマルチトークン・ドラフトヘッド
+        # h=0 は標準 lm_head を直接使い、h=1..H-1 は残差アダプタ経由で予測
+        self.horizon_proj = [
+            nn.Linear(cfg.dim, cfg.dim, bias=False) for _ in range(max(0, self.draft_horizon - 1))
+        ]
+        # 予測した未来 H トークンの下書き埋め込みを次ループへ戻して同時推敲する融合層
+        self.draft_fuse = nn.Linear(self.draft_horizon * cfg.dim, cfg.dim, bias=False)
+        self.norm_fuse = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps)
+
+        # トークン単位の動的打ち切り（Halt）判定ヘッド
         self.halt_head = nn.Linear(cfg.dim, 1, bias=True)
         self.halt_head.bias = mx.array([-1.5])
 
-        self._compiled_encode = mx.compile(self.encode_context)
-        self._compiled_denoise_step = mx.compile(self.denoise_single_loop)
-
-    def encode_context(self, clean_ids: mx.array, states: Optional[list] = None) -> Tuple[mx.array, list]:
-        h = self.embed(clean_ids)
-        next_states = []
-        for i, layer in enumerate(self.context_mamba):
-            st = None if states is None else states[i]
-            h, next_st = layer(h, state=st)
-            next_states.append(next_st)
-        return self.ctx_proj(h), next_states
-
-    def denoise_single_loop(
-        self,
-        x: mx.array,
-        step_idx: int,
-    ) -> Tuple[mx.array, mx.array, mx.array, list]:
-        """1ループ分のコア処理＋出力ロジット＋Haltロジットを返す（推論時の動的Halt用）"""
-        eff_idx = min(step_idx, self.cfg.max_loops - 1)
-        s_emb = self.step_emb(mx.array([eff_idx]))
-        step_counts = []
-        for layer in self.core_layers:
-            x, counts = layer(x, step_idx=eff_idx, step_emb=s_emb, mask=None)
-            step_counts.append(counts)
-
+    def _predict_multi_horizon(self, x: mx.array) -> List[mx.array]:
+        """現在の隠れ状態 x (B, L, D) から未来 H トークン分のロジットリストを返す"""
         h_norm = self.norm_out(x)
-        logits = self.lm_head(h_norm)
-        halt_logit = self.halt_head(mx.mean(h_norm, axis=1))  # (B_blk, 1)
-        return x, logits, halt_logit, step_counts
+        logits_list = [self.lm_head(h_norm)]
+        for proj in self.horizon_proj:
+            h_fut = self.norm_out(x + proj(h_norm))
+            logits_list.append(self.lm_head(h_fut))
+        return logits_list
 
-    def denoise_blocks(
+    def _draft_feedback_emb(self, logits_list: List[mx.array], dtype: mx.Dtype) -> mx.array:
+        """Top-K 確率の期待埋め込みを計算し、次ループの推敲入力を生成（省メモリ・完全因果）"""
+        K = self.draft_top_k
+        embs = []
+        for logits in logits_list:
+            lg = mx.stop_gradient(logits.astype(mx.float32))
+            top_idx = mx.argpartition(-lg, kth=K - 1, axis=-1)[..., :K]
+            top_vals = mx.take_along_axis(lg, top_idx, axis=-1)
+            top_probs = mx.softmax(top_vals, axis=-1).astype(dtype)     # (B, L, K)
+            gathered = self.embed.weight[top_idx]                       # (B, L, K, D)
+            soft_emb = mx.sum(gathered * top_probs[..., None], axis=-2) # (B, L, D)
+            embs.append(soft_emb)
+
+        concat_embs = mx.concatenate(embs, axis=-1)  # (B, L, H * D)
+        return self.norm_fuse(self.draft_fuse(concat_embs))
+
+    def forward_loops(
         self,
-        noisy_ids: mx.array,
-        block_ctx: mx.array,
+        input_ids: mx.array,
         num_loops: Optional[int] = None,
         return_all_steps: bool = False,
     ):
         loops = num_loops or self.cfg.default_loops
-        x = self.embed(noisy_ids) + block_ctx
+        x = self.embed(input_ids)
+        x, _ = self.stem_mamba(x)
 
         layer_counts = [
             mx.zeros((self.cfg.max_loops, self.cfg.num_routed_experts), dtype=mx.float32)
             for _ in self.core_layers
         ]
-        all_logits = []
+        all_step_logits = []
         all_halt_logits = []
 
         for step in range(loops):
             eff_idx = min(step, self.cfg.max_loops - 1)
-            x, logits, halt_logit, step_counts = self.denoise_single_loop(x, eff_idx)
-            for idx, counts in enumerate(step_counts):
+            s_emb = self.step_emb(mx.array([eff_idx]))
+
+            for idx, layer in enumerate(self.core_layers):
+                x, counts, _ = layer(x, step_idx=eff_idx, step_emb=s_emb, state=None)
                 layer_counts[idx] = layer_counts[idx].at[eff_idx].add(counts)
+
+            logits_list = self._predict_multi_horizon(x)
             if return_all_steps:
-                all_logits.append(logits)
-                all_halt_logits.append(halt_logit)
+                all_step_logits.append(logits_list)
+                all_halt_logits.append(self.halt_head(self.norm_out(x)))
+
+            # 最終ループ以外は、予測した未来4トークンの下書きを戻して次ループで同時推敲
+            if step < loops - 1:
+                x = x + self._draft_feedback_emb(logits_list, x.dtype)
 
         if return_all_steps:
-            return all_logits, all_halt_logits, layer_counts
-        return logits, layer_counts
+            return all_step_logits, all_halt_logits, layer_counts
+        return logits_list, layer_counts
 
     def update_moe_biases(self, accum_layer_counts: list, update_rate: float):
         for layer, counts in zip(self.core_layers, accum_layer_counts):
             layer.moe.update_bias(counts, update_rate)
 
-    def _get_shifted_block_ctx(self, clean_ids: mx.array) -> mx.array:
-        B, L = clean_ids.shape
-        blk = self.block_size
-        n_blocks = L // blk
-
-        full_ctx, _ = self.encode_context(clean_ids)
-        block_end_ctx = full_ctx.reshape(B, n_blocks, blk, self.cfg.dim)[:, :, -1:, :]
-        bos_blk = mx.broadcast_to(self.bos_ctx[:, :1, :].astype(full_ctx.dtype), (B, 1, 1, self.cfg.dim))
-        shifted_end_ctx = mx.concatenate([bos_blk, block_end_ctx[:, :-1, :, :]], axis=1)
-        return mx.broadcast_to(shifted_end_ctx, (B, n_blocks, blk, self.cfg.dim)).reshape(
-            B * n_blocks, blk, self.cfg.dim
-        )
-
     def __call__(
         self,
-        clean_ids: mx.array,
-        noisy_ids: mx.array,
+        input_ids: mx.array,
         num_loops: Optional[int] = None,
-    ) -> Tuple[mx.array, list]:
-        B, L = clean_ids.shape
-        blk = self.block_size
-        assert L % blk == 0, f"seq_len ({L}) must be divisible by block_size ({blk})"
-        ctx_blocks = self._get_shifted_block_ctx(clean_ids)
-        noisy_blocks = noisy_ids.reshape(-1, blk)
-
-        logits, layer_counts = self.denoise_blocks(noisy_blocks, ctx_blocks, num_loops=num_loops)
-        return logits.reshape(B, L, self.cfg.vocab_size), layer_counts
+    ) -> Tuple[List[mx.array], list]:
+        return self.forward_loops(input_ids, num_loops=num_loops, return_all_steps=False)
 
     def compute_loss_with_halt(
         self,
-        clean_ids: mx.array,
-        noisy_ids: mx.array,
-        mask_bool: mx.array,
-        inv_t: mx.array,
+        chunk_ids: mx.array,
         num_loops: int,
     ) -> Tuple[mx.array, list]:
-        """語彙ロジット計算を最終ループ1回のみに抑えつつ、隠れ状態の収束度から動的 Halt を学習"""
-        B, L = clean_ids.shape
-        blk = self.block_size
-        n_blocks = L // blk
+        """
+        chunk_ids: (B, L + H)
+          - 入力: chunk_ids[:, :L]
+          - 正解: h=0..H-1 に対して chunk_ids[:, 1+h : L+1+h]
+        全ループの Multi-Token 予測改善 + PonderNet 動的 Halt を同時学習
+        """
+        H = self.draft_horizon
+        L = chunk_ids.shape[1] - H
+        input_ids = chunk_ids[:, :L]
+        targets_list = [chunk_ids[:, 1 + h : L + 1 + h] for h in range(H)]
 
-        ctx_blocks = self._get_shifted_block_ctx(clean_ids)
-        noisy_blocks = noisy_ids.reshape(B * n_blocks, blk)
+        # 近い未来ほど重みを高くしつつ、4トークン先まで同時に学習（合計重み = 1.0）
+        raw_h_weights = [1.0 / (1.0 + 0.5 * h) for h in range(H)]
+        w_sum = sum(raw_h_weights)
+        h_weights = [w / w_sum for w in raw_h_weights]
 
-        x = self.embed(noisy_blocks) + ctx_blocks
-        layer_counts = [
-            mx.zeros((self.cfg.max_loops, self.cfg.num_routed_experts), dtype=mx.float32)
-            for _ in self.core_layers
-        ]
-        all_h = []
-        all_halt_logits = []
+        all_step_logits, all_halt_logits, layer_counts = self.forward_loops(
+            input_ids, num_loops=num_loops, return_all_steps=True
+        )
 
-        for step in range(num_loops):
-            eff_idx = min(step, self.cfg.max_loops - 1)
-            s_emb = self.step_emb(mx.array([eff_idx]))
-            for idx, layer in enumerate(self.core_layers):
-                x, counts = layer(x, step_idx=eff_idx, step_emb=s_emb, mask=None)
-                layer_counts[idx] = layer_counts[idx].at[eff_idx].add(counts)
-
-            h_norm = self.norm_out(x)
-            all_h.append(h_norm)
-            all_halt_logits.append(self.halt_head(mx.mean(h_norm, axis=1)))
-
-        # 最終ループのみで語彙予測ロスを計算（32,768次元の計算を1回に削減しメモリ・速度を最適化）
-        final_logits = self.lm_head(all_h[-1])
-        targets_blk = clean_ids.reshape(B * n_blocks, blk)
-        mask_f = mask_bool.reshape(B * n_blocks, blk).astype(mx.float32)
-        inv_t_blk = mx.broadcast_to(inv_t[:, None], (B, n_blocks)).reshape(B * n_blocks)
-
-        ce = nn.losses.cross_entropy(final_logits, targets_blk, reduction="none")
-        blk_ce = mx.sum(ce * mask_f, axis=-1) / mx.maximum(mx.sum(mask_f, axis=-1), 1.0)
-        main_loss = mx.mean(blk_ce * inv_t_blk)
-
-        # PonderNet 停止分布 + 最終表現との差分による Halt 学習（両端に stop_gradient で思考崩壊を防止）
+        # PonderNet 停止確率分布の計算（トークン単位: 各 (B, L, 1)）
         halt_probs = [mx.sigmoid(hl.astype(mx.float32)) for hl in all_halt_logits]
         unhalted = mx.ones_like(halt_probs[0])
         step_weights = []
@@ -439,14 +377,24 @@ class HybridLoopedDiffusionLM(nn.Module):
             else:
                 p_s = unhalted * halt_probs[s]
                 unhalted = unhalted * (1.0 - halt_probs[s])
-            step_weights.append(p_s)
+            step_weights.append(p_s[..., 0])  # (B, L)
 
-        h_target = mx.stop_gradient(all_h[-1].astype(mx.float32))
-        halt_refine_loss = mx.array(0.0, dtype=mx.float32)
+        # 各ループ s での Multi-Token Cross-Entropy 損失
+        step_ce_losses = []
         for s in range(num_loops):
-            diff = mx.stop_gradient(mx.mean((all_h[s].astype(mx.float32) - h_target) ** 2, axis=(1, 2)))
-            halt_refine_loss = halt_refine_loss + mx.mean(step_weights[s][:, 0] * diff)
+            ce_s = mx.array(0.0, dtype=mx.float32)
+            for h in range(H):
+                ce_sh = nn.losses.cross_entropy(all_step_logits[s][h], targets_list[h], reduction="none")
+                ce_s = ce_s + h_weights[h] * ce_sh  # (B, L)
+            step_ce_losses.append(ce_s)
 
+        # 最終ループの確実な予測損失 + PonderNet 期待損失（深いループほど下がるなら継続を学習）
+        final_task_loss = mx.mean(step_ce_losses[-1])
+        ponder_task_loss = mx.array(0.0, dtype=mx.float32)
+        for s in range(num_loops):
+            ponder_task_loss = ponder_task_loss + mx.mean(step_weights[s] * step_ce_losses[s])
+
+        # 幾何分布事前分布との KL ダイバージェンス（Halt 崩壊の防止）
         prior_p = getattr(self.cfg, "halt_prior_p", 0.35)
         kl_weight = getattr(self.cfg, "halt_kl_weight", 0.02)
         kl_loss = mx.array(0.0, dtype=mx.float32)
@@ -457,91 +405,127 @@ class HybridLoopedDiffusionLM(nn.Module):
             p_s = mx.clip(step_weights[s], 1e-6, 1.0)
             kl_loss = kl_loss + mx.mean(p_s * (mx.log(p_s) - math.log(max(prior_s, 1e-6))))
 
-        total_loss = main_loss + 0.5 * halt_refine_loss + kl_weight * kl_loss
+        total_loss = 0.7 * final_task_loss + 0.3 * ponder_task_loss + kl_weight * kl_loss
         return total_loss, layer_counts
+
+    def _step_ssm_and_draft(
+        self,
+        tokens: mx.array,
+        stem_state: Tuple[mx.array, mx.array],
+        core_states: List[List[Tuple[mx.array, mx.array]]],
+        loops_per_step: int,
+        halt_threshold: float,
+    ):
+        """
+        1〜H トークンを Mamba-2 の O(1) ステートへ送り込み、
+        最後の位置から未来 H トークンの下書きをループ推敲して返す（KVキャッシュ 0バイト）
+        """
+        x, next_stem_state = self.stem_mamba(self.embed(tokens), state=stem_state)
+        _, L_cur, _ = x.shape
+
+        next_core_states = []
+        cum_halt = 0.0
+        rem_prob = 1.0
+        logits_list = None
+
+        for loop_idx in range(loops_per_step):
+            eff_idx = min(loop_idx, self.cfg.max_loops - 1)
+            s_emb = self.step_emb(mx.array([eff_idx]))
+
+            layer_states_out = []
+            for l_idx, layer in enumerate(self.core_layers):
+                x, _, st_out = layer(x, step_idx=eff_idx, step_emb=s_emb, state=core_states[loop_idx][l_idx])
+                layer_states_out.append(st_out)
+            next_core_states.append(layer_states_out)
+
+            # 末尾トークン位置で未来 H トークンを下書き
+            x_last = x[:, -1:, :]
+            logits_list = self._predict_multi_horizon(x_last)
+
+            if halt_threshold < 1.0 and loop_idx < loops_per_step - 1:
+                h_logit = self.halt_head(self.norm_out(x_last))
+                h_prob = float(mx.mean(mx.sigmoid(h_logit.astype(mx.float32))).item())
+                cum_halt += rem_prob * h_prob
+                rem_prob *= (1.0 - h_prob)
+                if cum_halt >= halt_threshold:
+                    for rem_idx in range(loop_idx + 1, loops_per_step):
+                        next_core_states.append(core_states[rem_idx])
+                    break
+
+            if loop_idx < loops_per_step - 1:
+                fb = self._draft_feedback_emb(logits_list, x.dtype)
+                if L_cur == 1:
+                    x = x + fb
+                else:
+                    x = mx.concatenate([x[:, :-1, :], x_last + fb], axis=1)
+
+        return logits_list, next_stem_state, next_core_states
 
     def generate_diffusion(
         self,
         prompt_ids: mx.array,
-        num_blocks_to_gen: int = 4,
-        denoise_steps: int = 8,
+        max_new_tokens: int = 96,
         loops_per_step: int = 4,
         temperature: float = 0.7,
         halt_threshold: float = 0.6,
+        accept_threshold: float = 0.55,
     ) -> mx.array:
         """
-        halt_threshold:
-          - 0.3〜0.4: 自信がある箇所は1〜2ループで即打ち切り（爆速モード）
-          - 0.6〜0.7: バランス型（標準）
-          - 1.0: Halt無効（必ず loops_per_step 回フル思考）
+        KVキャッシュ完全ゼロの並列ドラフト推敲生成:
+          - loops_per_step: 未来4トークンを何ループ推敲するか（1〜8）
+          - halt_threshold: 動的Halt感度（0.3=爆速 / 0.6=標準 / 1.0=最大ループ強制）
+          - accept_threshold: 並列確定の確信度閾値（0.0=常に4トークン同時確定 / 0.55=適応的並列 / 1.0=1トークンずつ確定）
         """
-        B, L_prompt = prompt_ids.shape
-        blk = self.block_size
+        B, _ = prompt_ids.shape
         dtype = self.embed.weight.dtype
 
-        states = [layer.init_state(B, dtype) for layer in self.context_mamba]
-        curr_ctx = mx.broadcast_to(self.bos_ctx.astype(dtype), (B, blk, self.cfg.dim))
+        stem_state = self.stem_mamba.init_state(B, dtype)
+        core_states = [
+            [layer.mamba.init_state(B, dtype) for layer in self.core_layers]
+            for _ in range(loops_per_step)
+        ]
 
-        n_full_prompt_blocks = L_prompt // blk
-        for b in range(n_full_prompt_blocks):
-            chunk = prompt_ids[:, b * blk : (b + 1) * blk]
-            curr_ctx, states = self._compiled_encode(chunk, states)
+        # プロンプト全体を一度にチャンク並列処理して O(1) ステートへ圧縮
+        logits_list, stem_state, core_states = self._step_ssm_and_draft(
+            prompt_ids, stem_state, core_states, loops_per_step, halt_threshold
+        )
+        mx.eval(logits_list, stem_state, core_states)
 
-        generated = [prompt_ids[:, : n_full_prompt_blocks * blk]]
+        generated = [prompt_ids]
+        total_gen = 0
 
-        for _ in range(num_blocks_to_gen):
-            tokens = mx.full((B, blk), self.mask_token_id, dtype=mx.int32)
-            is_masked = mx.ones((B, blk), dtype=mx.bool_)
-            step_ctx = mx.broadcast_to(curr_ctx[:, -1:, :], (B, blk, self.cfg.dim))
+        while total_gen < max_new_tokens:
+            # 未来 H トークンの候補と確信度を一括サンプリング
+            cand_tokens = []
+            cand_confs = []
+            for h_logits in logits_list:
+                lg = h_logits[:, 0, :].astype(mx.float32) / max(temperature, 1e-5)
+                probs = mx.softmax(lg, axis=-1)
+                tok = mx.random.categorical(lg)  # (B,)
+                conf = mx.take_along_axis(probs, tok[:, None], axis=-1)[:, 0]
+                cand_tokens.append(tok)
+                cand_confs.append(conf)
 
-            for step in range(denoise_steps):
-                x = self.embed(tokens) + step_ctx
-                cum_halt = 0.0
-                rem_prob = 1.0
+            mx.eval(cand_tokens, cand_confs)
 
-                for loop_idx in range(loops_per_step):
-                    x, logits, halt_logit, _ = self._compiled_denoise_step(x, loop_idx)
-                    if halt_threshold < 1.0 and loop_idx < loops_per_step - 1:
-                        h_prob = float(mx.mean(mx.sigmoid(halt_logit.astype(mx.float32))).item())
-                        cum_halt += rem_prob * h_prob
-                        rem_prob *= (1.0 - h_prob)
-                        if cum_halt >= halt_threshold:
-                            break
+            # 先頭1トークンは必ず確定し、2〜Hトークン目は確信度が閾値以上なら並列一括確定
+            n_accept = 1
+            for h in range(1, min(self.draft_horizon, max_new_tokens - total_gen)):
+                if float(mx.min(cand_confs[h]).item()) >= accept_threshold:
+                    n_accept += 1
+                else:
+                    break
 
-                logits_f32 = logits.astype(mx.float32) / max(temperature, 1e-5)
-                probs = mx.softmax(logits_f32, axis=-1)
-                sampled = mx.random.categorical(logits_f32)
-                conf = mx.take_along_axis(probs, sampled[..., None], axis=-1)[..., 0]
+            accepted_chunk = mx.stack(cand_tokens[:n_accept], axis=1)  # (B, n_accept)
+            generated.append(accepted_chunk)
+            total_gen += n_accept
 
-                keep_ratio = (step + 1) / denoise_steps
-                k_unmask = max(1, int(blk * keep_ratio))
-                score = mx.where(is_masked, conf, 1e9)
-                thresh = mx.sort(score, axis=-1)[:, blk - k_unmask : blk - k_unmask + 1]
-                unmask_now = score >= thresh
+            if total_gen >= max_new_tokens:
+                break
 
-                tokens = mx.where(unmask_now & is_masked, sampled, tokens)
-                is_masked = is_masked & (~unmask_now)
-                mx.eval(tokens, is_masked)
-
-            generated.append(tokens)
-            curr_ctx, states = self._compiled_encode(tokens, states)
+            # 確定した n_accept トークンを O(1) ステートへ反映し、次の H トークンを推敲
+            logits_list, stem_state, core_states = self._step_ssm_and_draft(
+                accepted_chunk, stem_state, core_states, loops_per_step, halt_threshold
+            )
 
         return mx.concatenate(generated, axis=1)
-
-
-if __name__ == "__main__":
-    cfg = ModelConfig()
-    model = HybridLoopedDiffusionLM(cfg)
-    model.set_dtype(mx.bfloat16)
-    for layer in model.core_layers:
-        layer.moe.expert_bias = layer.moe.expert_bias.astype(mx.float32)
-    mx.eval(model.parameters())
-
-    total = sum(v.size for _, v in nn.utils.tree_flatten(model.parameters()))
-    print(f"Total Parameters: {total / 1e6:.2f}M")
-
-    model.eval()
-    prompt = mx.random.randint(1, cfg.vocab_size, (1, 32))
-    out = model.generate_diffusion(prompt, num_blocks_to_gen=2, denoise_steps=4, halt_threshold=0.6)
-    mx.eval(out)
-    print(f"Sparse MoE Diffusion Output shape: {out.shape}")

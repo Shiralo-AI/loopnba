@@ -82,7 +82,7 @@ def get_lr_scale(step: int, cfg: TrainConfig) -> float:
     return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * progress))
 
 
-def create_token_stream(tokenizer, cfg: TrainConfig, epoch_seed: int) -> Iterator[List[int]]:
+def create_token_stream(tokenizer, chunk_len: int, cfg: TrainConfig, epoch_seed: int) -> Iterator[List[int]]:
     """FineWeb-Edu (75%) + Cosmopedia (25%) のストリーミング・トークンチャンク生成器"""
     rng = random.Random(epoch_seed)
     edu_ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
@@ -118,21 +118,9 @@ def create_token_stream(tokenizer, cfg: TrainConfig, epoch_seed: int) -> Iterato
         ids.append(eos_id)
         buf.extend(ids)
 
-        while len(buf) >= cfg.seq_len:
-            yield buf[: cfg.seq_len]
-            buf = buf[cfg.seq_len :]
-
-
-def make_diffusion_batch(clean_ids: mx.array, mask_token_id: int):
-    """ブロック拡散のランダムマスクノイズと重み 1/t を生成（100%マスク状態も学習）"""
-    B, _ = clean_ids.shape
-    t = mx.random.uniform(0.10, 1.00, shape=(B, 1), dtype=mx.float32)
-    mask_bool = mx.random.uniform(0.0, 1.0, shape=clean_ids.shape) < t
-    first_col = mx.zeros_like(mask_bool).at[:, 0].add(True)
-    mask_bool = mx.where(mx.sum(mask_bool.astype(mx.int32), axis=-1, keepdims=True) == 0, first_col, mask_bool)
-    noisy_ids = mx.where(mask_bool, mask_token_id, clean_ids)
-    inv_t = 1.0 / t[:, 0]
-    return noisy_ids, mask_bool, inv_t
+        while len(buf) >= chunk_len:
+            yield buf[:chunk_len]
+            buf = buf[chunk_len:]
 
 
 def evaluate_and_sample(
@@ -140,42 +128,39 @@ def evaluate_and_sample(
     tokenizer,
     val_batches: List[mx.array],
     model_cfg: ModelConfig,
-    train_cfg: TrainConfig,
     step: int,
     seen_tokens: int,
     last_imb: float,
 ):
     model.eval()
     val_losses = []
-    for clean_ids in val_batches:
-        noisy_ids, mask_bool, _ = make_diffusion_batch(clean_ids, model_cfg.mask_token_id)
-        logits, _ = model(clean_ids, noisy_ids, num_loops=model_cfg.default_loops)
-        ce = nn.losses.cross_entropy(logits, clean_ids, reduction="none")
-        mask_f = mask_bool.astype(mx.float32)
-        loss_val = mx.sum(ce * mask_f) / mx.maximum(mx.sum(mask_f), 1.0)
-        mx.eval(loss_val)
-        val_losses.append(float(loss_val.item()))
+    H = model_cfg.draft_horizon
+    for chunk_ids in val_batches:
+        L = chunk_ids.shape[1] - H
+        logits_list, _ = model(chunk_ids[:, :L], num_loops=model_cfg.default_loops)
+        # 標準の次トークン予測 Val Loss (PPL = exp(Val Loss))
+        ce = nn.losses.cross_entropy(logits_list[0], chunk_ids[:, 1 : L + 1], reduction="mean")
+        mx.eval(ce)
+        val_losses.append(float(ce.item()))
 
     avg_val_loss = sum(val_losses) / max(1, len(val_losses))
-    print(f"\n[Step {step}] Val Loss: {avg_val_loss:.3f} | Imbalance: {last_imb:.2f}x | Seen: {seen_tokens / 1e9:.3f}B")
+    ppl = math.exp(min(avg_val_loss, 20.0))
+    print(f"\n[Step {step}] Val Loss: {avg_val_loss:.3f} (PPL: {ppl:.1f}) | Imbalance: {last_imb:.2f}x | Seen: {seen_tokens / 1e9:.3f}B")
 
     prompt_text = "In science and mathematics, the fundamental principle behind"
-    bos_id = tokenizer.bos_token_id if tokenizer.bos_token_id is not None else 1
-    p_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
-    pad_len = (model_cfg.block_size - (len(p_ids) % model_cfg.block_size)) % model_cfg.block_size
-    p_ids = [bos_id] * pad_len + p_ids
+    p_ids = tokenizer.encode(prompt_text, add_special_tokens=True)
 
     out_ids = model.generate_diffusion(
         mx.array([p_ids], dtype=mx.int32),
-        num_blocks_to_gen=3,
-        denoise_steps=8,
-        loops_per_step=3,
+        max_new_tokens=48,
+        loops_per_step=4,
         temperature=0.7,
         halt_threshold=0.6,
+        accept_threshold=0.55,
     )
     mx.eval(out_ids)
-    sample_text = tokenizer.decode(out_ids[0, pad_len:].tolist(), skip_special_tokens=True)
-    print(f"[Diffusion Sample] {repr(sample_text)}\n")
+    sample_text = tokenizer.decode(out_ids[0].tolist(), skip_special_tokens=True)
+    print(f"[SSM Draft Sample] {repr(sample_text)}\n")
     model.train()
 
 
@@ -210,7 +195,7 @@ def main():
     mx.eval(model.parameters())
 
     total_params = sum(v.size for _, v in tree_flatten(model.parameters()))
-    print(f"[Sparse MoE + Block Diffusion] Target: {train_cfg.max_steps} steps (~2.01B tokens) | Params: {total_params / 1e6:.2f}M")
+    print(f"[Pure Looped Mamba-2 MoE + Multi-Token Draft] Target: {train_cfg.max_steps} steps (~2.01B tokens) | Params: {total_params / 1e6:.2f}M")
 
     optimizer = build_optimizer(model, train_cfg)
     save_dir = Path(train_cfg.save_dir)
@@ -231,14 +216,15 @@ def main():
             seen_tokens = meta.get("seen_tokens", 0)
         print(f"Resumed from step {start_step} (seen={seen_tokens / 1e9:.3f}B)")
 
-    val_stream = create_token_stream(tokenizer, train_cfg, epoch_seed=9999)
+    chunk_len = train_cfg.seq_len + model_cfg.draft_horizon
+    val_stream = create_token_stream(tokenizer, chunk_len, train_cfg, epoch_seed=9999)
     val_batches = []
     for _ in range(8):
         seqs = [next(val_stream) for _ in range(train_cfg.batch_size)]
         val_batches.append(mx.array(seqs, dtype=mx.int32))
 
-    def loss_fn(model, clean_ids, noisy_ids, mask_bool, inv_t, loops):
-        return model.compute_loss_with_halt(clean_ids, noisy_ids, mask_bool, inv_t, num_loops=loops)
+    def loss_fn(model, chunk_ids, loops):
+        return model.compute_loss_with_halt(chunk_ids, num_loops=loops)
 
     loss_and_grad_fn = nn.value_and_grad(model, loss_fn)
 
@@ -250,7 +236,7 @@ def main():
         if step >= train_cfg.max_steps:
             break
 
-        train_stream = create_token_stream(tokenizer, train_cfg, epoch_seed=train_cfg.seed + epoch)
+        train_stream = create_token_stream(tokenizer, chunk_len, train_cfg, epoch_seed=train_cfg.seed + epoch)
         pbar = tqdm(
             range(step, train_cfg.max_steps),
             initial=step,
@@ -277,12 +263,9 @@ def main():
 
             for _ in range(train_cfg.grad_accum_steps):
                 seqs = [next(train_stream) for _ in range(train_cfg.batch_size)]
-                clean_ids = mx.array(seqs, dtype=mx.int32)
-                noisy_ids, mask_bool, inv_t = make_diffusion_batch(clean_ids, model_cfg.mask_token_id)
+                chunk_ids = mx.array(seqs, dtype=mx.int32)
 
-                (loss, layer_counts), grads = loss_and_grad_fn(
-                    model, clean_ids, noisy_ids, mask_bool, inv_t, loops
-                )
+                (loss, layer_counts), grads = loss_and_grad_fn(model, chunk_ids, loops)
 
                 if accum_grads is None:
                     accum_grads = grads
@@ -326,7 +309,7 @@ def main():
             if step % train_cfg.save_every == 0:
                 save_checkpoint(model, save_dir, step, epoch, seen_tokens)
                 evaluate_and_sample(
-                    model, tokenizer, val_batches, model_cfg, train_cfg, step, seen_tokens, last_imb
+                    model, tokenizer, val_batches, model_cfg, step, seen_tokens, last_imb
                 )
                 mx.clear_cache()
 
