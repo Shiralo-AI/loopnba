@@ -166,7 +166,7 @@ class MoELayer(nn.Module):
         self.hidden_dim = cfg.moe_hidden_dim
         self.num_routed = cfg.num_routed_experts
         self.top_k = cfg.top_k
-        self.capacity_factor = 1.3
+        self.capacity_factor = 1.6
 
         self.shared = SwiGLU(cfg.dim, cfg.moe_hidden_dim * cfg.num_shared_experts)
         self.router = nn.Linear(cfg.dim, self.num_routed, bias=False)
